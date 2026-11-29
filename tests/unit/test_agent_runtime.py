@@ -75,14 +75,32 @@ def test_stop_conditions_evaluation():
     assert res is not None
     assert res[0] == "task_timeout"
 
-    # 5. Token limit
-    state.total_tokens_used = 1500
+    # 5. Context limit uses latest context_tokens, not cumulative total_tokens_used
+    state.total_tokens_used = 5000
+    state.context_tokens = 500
+    res = StopConditionEvaluator.evaluate(state, turn_tool_calls=1, elapsed_seconds=5.0, config=config)
+    assert res is None
+
+    state.context_tokens = 1500
     res = StopConditionEvaluator.evaluate(state, turn_tool_calls=1, elapsed_seconds=5.0, config=config)
     assert res is not None
     assert res[0] == "token_limit"
+    state.context_tokens = 0
     state.total_tokens_used = 0
 
-    # 6. User cancellation
+    # 6. Cumulative turn spend limit (0 disables)
+    config_spend = AgentConfig(max_context_tokens=128000, max_turn_spend_tokens=2000)
+    state.turn_spend_tokens = 2500
+    res = StopConditionEvaluator.evaluate(state, turn_tool_calls=1, elapsed_seconds=5.0, config=config_spend)
+    assert res is not None
+    assert res[0] == "turn_token_budget"
+
+    config_spend_disabled = AgentConfig(max_context_tokens=128000, max_turn_spend_tokens=0)
+    res = StopConditionEvaluator.evaluate(state, turn_tool_calls=1, elapsed_seconds=5.0, config=config_spend_disabled)
+    assert res is None
+    state.turn_spend_tokens = 0
+
+    # 7. User cancellation
     state.is_cancelled = True
     res = StopConditionEvaluator.evaluate(state, turn_tool_calls=1, elapsed_seconds=5.0, config=config)
     assert res is not None

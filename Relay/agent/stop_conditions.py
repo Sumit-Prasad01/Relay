@@ -44,11 +44,18 @@ class StopConditionEvaluator:
                 f"Task exceeded execution timeout ({config.task_timeout_seconds}s).",
             )
 
-        # 5. Token budget exceeded
-        if state.total_tokens_used >= config.max_context_tokens:
+        # 5. Context window limit (latest request prompt size, not cumulative spend)
+        if state.context_tokens >= config.max_context_tokens:
             return (
                 "token_limit",
-                f"Session token usage ({state.total_tokens_used}) exceeded budget ({config.max_context_tokens}).",
+                f"Context size ({state.context_tokens}) exceeded max_context_tokens ({config.max_context_tokens}).",
+            )
+
+        # 6. Cumulative turn spend budget (0 disables)
+        if config.max_turn_spend_tokens > 0 and state.turn_spend_tokens >= config.max_turn_spend_tokens:
+            return (
+                "turn_token_budget",
+                f"Turn token spend ({state.turn_spend_tokens}) exceeded max_turn_spend_tokens ({config.max_turn_spend_tokens}).",
             )
 
         return None

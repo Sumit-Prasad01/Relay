@@ -18,11 +18,15 @@ from Relay.agent.state import AgentState
 from Relay.agent.stop_conditions import StopConditionEvaluator
 from Relay.config.schemas import RootConfig
 from Relay.context.builder import ContextBuilder
-from Relay.providers.base import LLMProvider, ModelRequest, ToolCall
+from Relay.context.tokenizer import TokenEstimator
+from Relay.providers.base import LLMProvider, ModelRequest, ToolCall, UsageInfo
 from Relay.security.snapshots import SnapshotManager
 from Relay.storage.event_store import EventStore
 from Relay.storage.session_store import SessionStore
 from Relay.tools.registry import ToolRegistry
+from Relay.utils.logging import get_logger
+
+logger = get_logger(__name__)
 
 
 @dataclass
@@ -64,6 +68,7 @@ class AgentLoop:
     ) -> AsyncIterator[AgentEvent]:
         """Execute a full turn for user input, streaming events as progress occurs."""
         state.turn_count += 1
+        state.reset_turn_spend()
         turn_start_time = time.time()
         turn_tool_calls = 0
 
@@ -141,6 +146,10 @@ class AgentLoop:
                 temperature=0.2,
                 timeout=float(self.config.terminal.timeout_seconds),
             )
+            breakdown = TokenEstimator.estimate_request_breakdown(
+                req,
+                base_system_prompt=self.base_system_prompt,
+            )
 
             yield AgentEvent(
                 event_type="model_request_started",
@@ -152,6 +161,7 @@ class AgentLoop:
             # Stream or generate
             assistant_content_parts: List[str] = []
             collected_tool_calls: List[ToolCall] = []
+            iter_usage: UsageInfo | None = None
 
             try:
                 if self.config.agent.stream:
@@ -173,13 +183,9 @@ class AgentLoop:
                                 tool_call=event.tool_call,
                             )
                         elif event.event_type == "usage" and event.usage:
-                            state.update_usage(event.usage.prompt_tokens, event.usage.completion_tokens)
-                            yield AgentEvent(
-                                event_type="usage_update",
-                                session_id=state.session_id,
-                                turn=state.turn_count,
-                                usage=event.usage,
-                            )
+                            iter_usage = event.usage
+                        elif event.event_type == "completion" and event.usage and iter_usage is None:
+                            iter_usage = event.usage
                 else:
                     res = await self.provider.generate(req)
                     if res.content:
@@ -193,7 +199,7 @@ class AgentLoop:
                     if res.tool_calls:
                         collected_tool_calls.extend(res.tool_calls)
                     if res.usage:
-                        state.update_usage(res.usage.prompt_tokens, res.usage.completion_tokens)
+                        iter_usage = res.usage
             except Exception as e:
                 err_str = str(e)
                 err_lower = err_str.lower()
@@ -243,6 +249,52 @@ class AgentLoop:
                 break
 
             full_content = "".join(assistant_content_parts)
+
+            if iter_usage is None:
+                est_completion = TokenEstimator.estimate_text(
+                    full_content + "".join(tc.name + tc.arguments for tc in collected_tool_calls)
+                )
+                iter_usage = UsageInfo(
+                    prompt_tokens=breakdown.total_estimated_prompt_tokens,
+                    completion_tokens=est_completion,
+                    total_tokens=breakdown.total_estimated_prompt_tokens + est_completion,
+                    estimated=True,
+                )
+
+            state.update_usage(
+                iter_usage.prompt_tokens,
+                iter_usage.completion_tokens,
+                iter_usage.cached_tokens,
+            )
+            yield AgentEvent(
+                event_type="usage_update",
+                session_id=state.session_id,
+                turn=state.turn_count,
+                usage=iter_usage,
+            )
+
+            token_payload = {
+                "turn": state.turn_count,
+                "iteration": state.iteration_count,
+                "estimated": breakdown.to_dict(),
+                "reported": iter_usage.model_dump(),
+            }
+            logger.debug(
+                "Iteration token breakdown (turn=%s iter=%s): est_prompt=%s reported_prompt=%s completion=%s cached=%s estimated_usage=%s breakdown=%s",
+                state.turn_count,
+                state.iteration_count,
+                breakdown.total_estimated_prompt_tokens,
+                iter_usage.prompt_tokens,
+                iter_usage.completion_tokens,
+                iter_usage.cached_tokens,
+                iter_usage.estimated,
+                breakdown.to_dict(),
+            )
+            self.event_store.record_event(
+                event_type="token_breakdown",
+                payload=token_payload,
+                session_id=state.session_id,
+            )
 
             # Deduplicate identical tool calls within a single response (ignoring distinct IDs)
             def _canonical_args(raw: str) -> str:

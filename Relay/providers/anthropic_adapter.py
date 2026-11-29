@@ -24,7 +24,7 @@ class AnthropicProvider(BaseProvider):
     """Adapter for native Anthropic Messages API."""
 
     DEFAULT_BASE_URL = "https://api.anthropic.com/v1"
-    API_VERSION = "2023-06-01"
+    API_VERSION = "2026-10-21"
 
     def __init__(self, api_key: Optional[str] = None, base_url: Optional[str] = None, timeout: float = 60.0):
         super().__init__(name="anthropic", base_url=base_url or self.DEFAULT_BASE_URL, api_key=api_key, timeout=timeout)
@@ -126,11 +126,7 @@ class AnthropicProvider(BaseProvider):
 
         usage = None
         if "usage" in data:
-            usage = UsageInfo(
-                prompt_tokens=data["usage"].get("input_tokens", 0),
-                completion_tokens=data["usage"].get("output_tokens", 0),
-                total_tokens=data["usage"].get("input_tokens", 0) + data["usage"].get("output_tokens", 0),
-            )
+            usage = self._parse_usage(data["usage"])
 
         return ModelResponse(
             content="".join(content_parts),
@@ -156,6 +152,9 @@ class AnthropicProvider(BaseProvider):
                     current_tool_id = ""
                     current_tool_name = ""
                     tool_arg_chunks: List[str] = []
+                    stream_usage_raw: Dict[str, int] = {}
+                    final_usage: Optional[UsageInfo] = None
+                    finish_reason = "stop"
 
                     async for line in response.aiter_lines():
                         if not line or not line.startswith("data: "):
@@ -170,7 +169,13 @@ class AnthropicProvider(BaseProvider):
 
                         event_type = event.get("type")
 
-                        if event_type == "content_block_start":
+                        if event_type == "message_start":
+                            msg_usage = event.get("message", {}).get("usage") or {}
+                            for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+                                if k in msg_usage and msg_usage[k] is not None:
+                                    stream_usage_raw[k] = int(msg_usage[k])
+
+                        elif event_type == "content_block_start":
                             block = event.get("content_block", {})
                             if block.get("type") == "tool_use":
                                 current_tool_id = block.get("id", "")
@@ -199,20 +204,27 @@ class AnthropicProvider(BaseProvider):
                                 tool_arg_chunks = []
 
                         elif event_type == "message_delta":
+                            delta_meta = event.get("delta", {})
+                            if delta_meta.get("stop_reason"):
+                                finish_reason = delta_meta["stop_reason"]
                             usage_data = event.get("usage")
                             if usage_data:
+                                for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+                                    if k in usage_data and usage_data[k] is not None:
+                                        stream_usage_raw[k] = int(usage_data[k])
+                                final_usage = self._parse_usage(stream_usage_raw)
                                 yield ModelEvent(
                                     event_type="usage",
-                                    usage=UsageInfo(
-                                        prompt_tokens=0,
-                                        completion_tokens=usage_data.get("output_tokens", 0),
-                                        total_tokens=usage_data.get("output_tokens", 0),
-                                    ),
+                                    usage=final_usage,
                                 )
+
+                    if final_usage is None and stream_usage_raw:
+                        final_usage = self._parse_usage(stream_usage_raw)
+                        yield ModelEvent(event_type="usage", usage=final_usage)
             except httpx.TimeoutException as e:
                 raise NetworkTimeoutError(f"Timeout streaming from Anthropic: {e}")
 
-        yield ModelEvent(event_type="completion", finish_reason="stop")
+        yield ModelEvent(event_type="completion", finish_reason=finish_reason, usage=final_usage)
 
     async def validate(self) -> ProviderHealth:
         if not self.api_key:
@@ -243,6 +255,22 @@ class AnthropicProvider(BaseProvider):
 
     def get_capabilities(self, model: str) -> ModelCapabilities:
         return self.capabilities_registry.get_capabilities(model)
+
+    @staticmethod
+    def _parse_usage(usage_data: Dict[str, Any]) -> UsageInfo:
+        input_tokens = int(usage_data.get("input_tokens", 0) or 0)
+        cache_read = int(usage_data.get("cache_read_input_tokens", 0) or 0)
+        cache_create = int(usage_data.get("cache_creation_input_tokens", 0) or 0)
+        output_tokens = int(usage_data.get("output_tokens", 0) or 0)
+        prompt_tokens = input_tokens + cache_read + cache_create
+        return UsageInfo(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=output_tokens,
+            total_tokens=prompt_tokens + output_tokens,
+            cached_tokens=cache_read,
+            cache_creation_tokens=cache_create,
+            estimated=False,
+        )
 
     def _handle_http_error(self, status: int, text: str) -> None:
         if status in (401, 403):

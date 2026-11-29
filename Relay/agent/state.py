@@ -21,6 +21,9 @@ class AgentState:
     prompt_tokens_used: int = 0
     completion_tokens_used: int = 0
     total_tokens_used: int = 0
+    cached_tokens_used: int = 0
+    context_tokens: int = 0
+    turn_spend_tokens: int = 0
     changed_files: List[str] = field(default_factory=list)
     is_cancelled: bool = False
     is_finished: bool = False
@@ -32,10 +35,21 @@ class AgentState:
         if path not in self.changed_files:
             self.changed_files.append(path)
 
-    def update_usage(self, prompt_tokens: int, completion_tokens: int) -> None:
+    def reset_turn_spend(self) -> None:
+        self.turn_spend_tokens = 0
+
+    def update_usage(
+        self,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cached_tokens: int = 0,
+    ) -> None:
         self.prompt_tokens_used += prompt_tokens
         self.completion_tokens_used += completion_tokens
         self.total_tokens_used += prompt_tokens + completion_tokens
+        self.cached_tokens_used += cached_tokens
+        self.context_tokens = prompt_tokens
+        self.turn_spend_tokens += prompt_tokens + completion_tokens
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -49,6 +63,9 @@ class AgentState:
             "prompt_tokens_used": self.prompt_tokens_used,
             "completion_tokens_used": self.completion_tokens_used,
             "total_tokens_used": self.total_tokens_used,
+            "cached_tokens_used": self.cached_tokens_used,
+            "context_tokens": self.context_tokens,
+            "turn_spend_tokens": self.turn_spend_tokens,
             "changed_files": list(self.changed_files),
             "is_cancelled": self.is_cancelled,
             "is_finished": self.is_finished,

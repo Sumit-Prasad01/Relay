@@ -639,13 +639,21 @@ def interactive_session(
             elif cmd == "/status":
                 from rich import box
                 from rich.panel import Panel
+                cache_ratio = (
+                    f" ({(state.cached_tokens_used / state.prompt_tokens_used) * 100:.1f}% cached)"
+                    if state.prompt_tokens_used > 0 and state.cached_tokens_used > 0
+                    else ""
+                )
                 status_body = (
                     f"[{DIM}]Session:[/{DIM}]         {state.session_id}\n"
                     f"[{DIM}]Provider:[/{DIM}]        [{ACCENT}]{state.provider_name}[/{ACCENT}]\n"
                     f"[{DIM}]Model:[/{DIM}]           [{ACCENT_ALT}]{state.model_name}[/{ACCENT_ALT}]\n"
                     f"[{DIM}]Permission Mode:[/{DIM}] [{WARNING}]{perm_manager.mode}[/{WARNING}]\n"
                     f"[{DIM}]Turn Count:[/{DIM}]      {state.turn_count}\n"
-                    f"[{DIM}]Total Tokens:[/{DIM}]    {state.total_tokens_used:,}\n"
+                    f"[{DIM}]Context Size:[/{DIM}]    {state.context_tokens:,}\n"
+                    f"[{DIM}]Turn Spend:[/{DIM}]      {state.turn_spend_tokens:,}\n"
+                    f"[{DIM}]Session Tokens:[/{DIM}]  {state.total_tokens_used:,}{cache_ratio}\n"
+                    f"[{DIM}]Cached Tokens:[/{DIM}]   {state.cached_tokens_used:,}\n"
                     f"[{DIM}]Files Modified:[/{DIM}]  {', '.join(state.changed_files) if state.changed_files else 'None'}"
                 )
                 console.print(Panel(status_body, title="Session Status", box=box.ROUNDED, border_style=BORDER, expand=False))
@@ -818,9 +826,14 @@ async def _run_turn_stream(runtime, state, prompt: str) -> None:
                 )
             )
 
+    tok = summary["tokens"]
+    ctx_val = tok.get("context", tok.get("prompt", 0))
+    spend_val = tok.get("turn_spend", tok.get("total", 0))
+    cached_val = tok.get("cached", 0)
     console.print(
-        f"[{DIM}]Tokens: {summary['tokens']['total']:,} "
-        f"(prompt {summary['tokens']['prompt']:,} · completion {summary['tokens']['completion']:,})[/{DIM}]"
+        f"[{DIM}]Tokens: session={tok['total']:,} "
+        f"(prompt {tok['prompt']:,} · completion {tok['completion']:,} · "
+        f"context {ctx_val:,} · turn_spend {spend_val:,} · cached {cached_val:,})[/{DIM}]"
     )
 
 

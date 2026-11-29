@@ -372,6 +372,52 @@ async def run_scenario(
 
         replay_warnings = list(getattr(provider, "warnings", []))
 
+        # Aggregate per-iteration token breakdown events from EventStore
+        tb_events = [
+            ev["payload"]
+            for ev in app_ctx.event_store.list_events_for_session(state.session_id)
+            if ev.get("event_type") == "token_breakdown"
+        ]
+        estimated_input = sum(
+            int(p.get("estimated", {}).get("total_estimated_prompt_tokens", 0))
+            for p in tb_events
+        )
+        peak_context = max(
+            [
+                max(
+                    int(p.get("estimated", {}).get("total_estimated_prompt_tokens", 0)),
+                    int(p.get("reported", {}).get("prompt_tokens", 0)),
+                )
+                for p in tb_events
+            ]
+            or [state.context_tokens]
+        )
+        breakdown_totals: dict[str, int | dict[str, int]] = {
+            "system_tokens": 0,
+            "injected_context_tokens": 0,
+            "tool_schema_tokens": 0,
+            "history_user_tokens": 0,
+            "history_assistant_text_tokens": 0,
+            "history_tool_call_args_tokens": 0,
+            "history_tool_result_total_tokens": 0,
+        }
+        tool_result_by_name: dict[str, int] = {}
+        for p in tb_events:
+            est = p.get("estimated", {})
+            for k in (
+                "system_tokens",
+                "injected_context_tokens",
+                "tool_schema_tokens",
+                "history_user_tokens",
+                "history_assistant_text_tokens",
+                "history_tool_call_args_tokens",
+                "history_tool_result_total_tokens",
+            ):
+                breakdown_totals[k] = int(breakdown_totals[k]) + int(est.get(k, 0))
+            for tname, ttok in (est.get("history_tool_result_tokens") or {}).items():
+                tool_result_by_name[tname] = tool_result_by_name.get(tname, 0) + int(ttok)
+        breakdown_totals["history_tool_result_tokens"] = tool_result_by_name
+
         return ScenarioResult(
             name=scenario.name,
             success=len(failure_reasons) == 0,
@@ -384,6 +430,10 @@ async def run_scenario(
                 output=state.completion_tokens_used,
                 cached=cached_tokens,
                 total=state.total_tokens_used,
+                estimated_input=estimated_input,
+                peak_context=peak_context,
+                turn_spend=state.turn_spend_tokens,
+                breakdown=breakdown_totals,
             ),
             invalid_tool_calls=invalid_tool_calls,
             denied_calls=denied_calls,
@@ -434,6 +484,8 @@ async def run_eval_suite(
         total_input_tokens=sum(r.tokens.input for r in results),
         total_output_tokens=sum(r.tokens.output for r in results),
         total_cached_tokens=sum(r.tokens.cached for r in results),
+        total_estimated_input_tokens=sum(r.tokens.estimated_input for r in results),
+        max_peak_context_tokens=max((r.tokens.peak_context for r in results), default=0),
         total_edit_failures=sum(r.edit_failures for r in results),
         total_invalid_tool_calls=sum(r.invalid_tool_calls for r in results),
         total_denied_calls=sum(r.denied_calls for r in results),

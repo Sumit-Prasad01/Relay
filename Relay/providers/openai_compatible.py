@@ -21,6 +21,41 @@ from Relay.providers.capabilities import CapabilityRegistry
 from Relay.utils.errors import AuthenticationError, RateLimitError, NetworkTimeoutError, RelayError
 
 
+def _safe_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    if isinstance(val, (int, float)):
+        return int(val)
+    return 0
+
+
+def _extract_detail_int(obj: Any, attr: str, nested_key: str) -> int:
+    details = obj.get(attr) if isinstance(obj, dict) else getattr(obj, attr, None)
+    if details is None:
+        return 0
+    val = details.get(nested_key) if isinstance(details, dict) else getattr(details, nested_key, None)
+    return _safe_int(val)
+
+
+def _parse_openai_usage(usage_obj: Any) -> UsageInfo:
+    prompt_tokens = _safe_int(usage_obj.get("prompt_tokens") if isinstance(usage_obj, dict) else getattr(usage_obj, "prompt_tokens", 0))
+    completion_tokens = _safe_int(usage_obj.get("completion_tokens") if isinstance(usage_obj, dict) else getattr(usage_obj, "completion_tokens", 0))
+    raw_total = usage_obj.get("total_tokens") if isinstance(usage_obj, dict) else getattr(usage_obj, "total_tokens", None)
+    total_tokens = _safe_int(raw_total) if raw_total is not None else (prompt_tokens + completion_tokens)
+    cached_tokens = _extract_detail_int(usage_obj, "prompt_tokens_details", "cached_tokens")
+    if cached_tokens == 0:
+        cached_tokens = _safe_int(usage_obj.get("cached_tokens") if isinstance(usage_obj, dict) else getattr(usage_obj, "cached_tokens", 0))
+    reasoning_tokens = _extract_detail_int(usage_obj, "completion_tokens_details", "reasoning_tokens")
+    return UsageInfo(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        cached_tokens=cached_tokens,
+        reasoning_tokens=reasoning_tokens,
+        estimated=False,
+    )
+
+
 class OpenAICompatibleProvider(BaseProvider):
     """Base provider handling any endpoint conforming to the OpenAI Chat Completions API."""
 
@@ -133,13 +168,7 @@ class OpenAICompatibleProvider(BaseProvider):
 
         usage = None
         if getattr(res, "usage", None):
-            usage = UsageInfo(
-                prompt_tokens=res.usage.prompt_tokens,
-                completion_tokens=res.usage.completion_tokens,
-                total_tokens=res.usage.total_tokens,
-                cached_tokens=getattr(getattr(res.usage, "prompt_tokens_details", None), "cached_tokens", None),
-                reasoning_tokens=getattr(getattr(res.usage, "completion_tokens_details", None), "reasoning_tokens", None),
-            )
+            usage = _parse_openai_usage(res.usage)
 
         return ModelResponse(
             content=content,
@@ -177,18 +206,16 @@ class OpenAICompatibleProvider(BaseProvider):
         # Buffers for accumulating streaming tool call arguments
         accumulated_tools: Dict[int, Dict[str, str]] = {}
         finish_reason = "stop"
+        latest_usage: Optional[UsageInfo] = None
 
         try:
             async for chunk in stream:
                 # Check for usage in chunk
                 if getattr(chunk, "usage", None):
+                    latest_usage = _parse_openai_usage(chunk.usage)
                     yield ModelEvent(
                         event_type="usage",
-                        usage=UsageInfo(
-                            prompt_tokens=chunk.usage.prompt_tokens,
-                            completion_tokens=chunk.usage.completion_tokens,
-                            total_tokens=chunk.usage.total_tokens,
-                        ),
+                        usage=latest_usage,
                     )
 
                 if not chunk.choices:
@@ -235,7 +262,7 @@ class OpenAICompatibleProvider(BaseProvider):
                 ),
             )
 
-        yield ModelEvent(event_type="completion", finish_reason=finish_reason)
+        yield ModelEvent(event_type="completion", finish_reason=finish_reason, usage=latest_usage)
 
     async def validate(self) -> ProviderHealth:
         """Validate connectivity and authentication."""

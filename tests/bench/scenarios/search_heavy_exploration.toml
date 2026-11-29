@@ -1,0 +1,90 @@
+name = "search_heavy_exploration"
+description = "Search-heavy exploration across a medium multi-file fixture"
+fixture = "tests/fixtures/multi_module_repo"
+prompt = "Search for all occurrences of 'calculate' or 'compute' or 'items' across the codebase and summarize how modules interact."
+permission_mode = "full-auto"
+max_iterations = 10
+
+[setup.write_files]
+"mod_alpha.py" = """
+def compute_alpha(items):
+    # compute alpha metrics over items
+    return [x * 2 for x in items]
+"""
+"mod_beta.py" = """
+from mod_alpha import compute_alpha
+
+def compute_beta(items):
+    # compute beta metrics over items
+    return sum(compute_alpha(items))
+"""
+"mod_gamma.py" = """
+def compute_gamma(items):
+    # compute gamma metrics over items
+    return len(items)
+"""
+"mod_delta.py" = """
+def compute_delta(items):
+    # compute delta metrics over items
+    return max(items) if items else 0
+"""
+
+[[turns]]
+text = "Searching for compute across the repository."
+[[turns.tool_calls]]
+id = "s1"
+name = "list_files"
+arguments = '{"path": "."}'
+[[turns.tool_calls]]
+id = "s2"
+name = "search_code"
+arguments = '{"query": "compute"}'
+[turns.usage]
+prompt_tokens = 450
+completion_tokens = 40
+total_tokens = 490
+
+[[turns]]
+text = "Searching for items and reading mod_alpha.py and mod_beta.py."
+[[turns.tool_calls]]
+id = "s3"
+name = "search_code"
+arguments = '{"query": "items"}'
+[[turns.tool_calls]]
+id = "s4"
+name = "read_file"
+arguments = '{"path": "mod_alpha.py"}'
+[[turns.tool_calls]]
+id = "s5"
+name = "read_file"
+arguments = '{"path": "mod_beta.py"}'
+[turns.usage]
+prompt_tokens = 780
+completion_tokens = 55
+total_tokens = 835
+
+[[turns]]
+text = "Reading core.py and service.py to inspect integration."
+[[turns.tool_calls]]
+id = "s6"
+name = "read_file"
+arguments = '{"path": "core.py"}'
+[[turns.tool_calls]]
+id = "s7"
+name = "read_file"
+arguments = '{"path": "service.py"}'
+[turns.usage]
+prompt_tokens = 1250
+completion_tokens = 45
+total_tokens = 1295
+
+[[turns]]
+text = "Summarized how compute_val, mod_alpha, mod_beta, core.py, and service.py interact."
+[turns.usage]
+prompt_tokens = 1650
+completion_tokens = 40
+total_tokens = 1690
+
+[success]
+output_contains = ["mod_alpha", "service.py"]
+files_unchanged = ["core.py", "service.py", "test_suite.py"]

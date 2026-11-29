@@ -3,7 +3,7 @@
 import json
 from abc import ABC, abstractmethod
 from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Protocol, runtime_checkable
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from Relay.utils.logging import redact_secrets
 
@@ -53,8 +53,15 @@ class UsageInfo(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
-    cached_tokens: Optional[int] = None
-    reasoning_tokens: Optional[int] = None
+    cached_tokens: int = 0
+    cache_creation_tokens: int = 0
+    reasoning_tokens: int = 0
+    estimated: bool = False
+
+    @field_validator("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "cache_creation_tokens", "reasoning_tokens", mode="before")
+    @classmethod
+    def _coerce_none_to_zero(cls, v: Any) -> int:
+        return 0 if v is None else int(v)
 
 
 class ModelRequest(BaseModel):

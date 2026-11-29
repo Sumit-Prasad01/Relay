@@ -13,6 +13,7 @@ class AgentConfig(BaseModel):
     task_timeout_seconds: int = Field(default=1800, ge=10)
     max_parallel_tools: int = Field(default=4, ge=1, le=16)
     max_context_tokens: int = Field(default=128000, ge=1000)
+    max_turn_spend_tokens: int = Field(default=1_500_000, ge=0)
     stream: bool = True
 
 

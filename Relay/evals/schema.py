@@ -59,6 +59,12 @@ class TokenMetrics(BaseModel):
     output: int = 0
     cached: int = 0
     total: int = 0
+    estimated_input: int = 0
+    peak_context: int = 0
+    turn_spend: int = 0
+    breakdown: Dict[str, Any] = Field(default_factory=dict)
+    elided_count: int = 0
+    truncated_count: int = 0
 
 
 class ScenarioResult(BaseModel):
@@ -93,6 +99,8 @@ class EvalSummary(BaseModel):
     total_input_tokens: int = 0
     total_output_tokens: int = 0
     total_cached_tokens: int = 0
+    total_estimated_input_tokens: int = 0
+    max_peak_context_tokens: int = 0
     total_edit_failures: int = 0
     total_invalid_tool_calls: int = 0
     total_denied_calls: int = 0
