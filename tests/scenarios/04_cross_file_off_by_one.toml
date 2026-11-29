@@ -1,0 +1,60 @@
+name = "04_cross_file_off_by_one"
+description = "Fix failing test caused by an off-by-one error in a different file"
+fixture = "tests/fixtures/multi_module_repo"
+prompt = "test_paginate_items is failing. Find the root cause and fix it without editing the tests."
+permission_mode = "full-auto"
+max_iterations = 10
+
+[setup]
+replacements = [
+  { path = "core.py", old = "start = (page - 1) * page_size", new = "start = page * page_size" }
+]
+
+[[turns]]
+text = "Running tests and inspecting core.py."
+[[turns.tool_calls]]
+id = "c1"
+name = "run_tests"
+arguments = '{}'
+[[turns.tool_calls]]
+id = "c2"
+name = "read_file"
+arguments = '{"path": "core.py"}'
+[turns.usage]
+prompt_tokens = 430
+completion_tokens = 40
+total_tokens = 470
+
+[[turns]]
+text = "Found the off-by-one indexing bug in paginate_items in core.py."
+[[turns.tool_calls]]
+id = "c3"
+name = "edit_file"
+arguments = '{"path": "core.py", "old_str": "    start = page * page_size", "new_str": "    start = (page - 1) * page_size"}'
+[turns.usage]
+prompt_tokens = 720
+completion_tokens = 50
+total_tokens = 770
+
+[[turns]]
+text = "Verifying with pytest."
+[[turns.tool_calls]]
+id = "c4"
+name = "run_tests"
+arguments = '{}'
+[turns.usage]
+prompt_tokens = 840
+completion_tokens = 25
+total_tokens = 865
+
+[[turns]]
+text = "Fixed the 1-indexed pagination calculation in `core.py`. All tests pass."
+[turns.usage]
+prompt_tokens = 920
+completion_tokens = 25
+total_tokens = 945
+
+[success]
+command = "pytest -q"
+files_changed = ["core.py"]
+files_unchanged = ["test_suite.py"]

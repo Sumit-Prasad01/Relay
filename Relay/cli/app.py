@@ -9,6 +9,7 @@ from Relay.cli.commands import (
     ask_command,
     config_app,
     doctor_command,
+    eval_app,
     init_command,
     interactive_session,
     models_app,
@@ -29,6 +30,7 @@ app.add_typer(config_app, name="config")
 app.add_typer(provider_app, name="provider")
 app.add_typer(models_app, name="models")
 app.add_typer(sessions_app, name="sessions")
+app.add_typer(eval_app, name="eval", hidden=True)
 
 # Direct commands
 app.command("init", help="Initialize workspace with .relay/ and AGENTS.md")(init_command)

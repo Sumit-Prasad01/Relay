@@ -1,0 +1,43 @@
+name = "07_diagnose_and_run_command"
+description = "Inspect pyproject.toml, run diagnose_project, and run a python diagnostic command"
+fixture = "tests/fixtures/sample_repo"
+prompt = "Diagnose the project configuration and verify the package name and version."
+permission_mode = "full-auto"
+max_iterations = 8
+
+[[turns]]
+text = "Running diagnose_project and reading pyproject.toml."
+[[turns.tool_calls]]
+id = "c1"
+name = "diagnose_project"
+arguments = '{}'
+[[turns.tool_calls]]
+id = "c2"
+name = "read_file"
+arguments = '{"path": "pyproject.toml"}'
+[turns.usage]
+prompt_tokens = 400
+completion_tokens = 35
+total_tokens = 435
+
+[[turns]]
+text = "Verifying module import via run_command."
+[[turns.tool_calls]]
+id = "c3"
+name = "run_command"
+arguments = '{"command": "python -c \"import calculator; print(calculator.add(1, 2))\""}'
+[turns.usage]
+prompt_tokens = 630
+completion_tokens = 35
+total_tokens = 665
+
+[[turns]]
+text = "Project `calculator` v0.1.0 uses Python (`python -m pytest`) and imports cleanly."
+[turns.usage]
+prompt_tokens = 720
+completion_tokens = 25
+total_tokens = 745
+
+[success]
+output_contains = ["calculator", "0.1.0"]
+files_unchanged = ["calculator.py", "test_calc.py", "pyproject.toml"]

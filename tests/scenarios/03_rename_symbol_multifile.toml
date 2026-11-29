@@ -1,0 +1,58 @@
+name = "03_rename_symbol_multifile"
+description = "Rename compute_val to calculate_total across 3 files"
+fixture = "tests/fixtures/multi_module_repo"
+prompt = "Rename compute_val to calculate_total across core.py, service.py, and test_suite.py."
+permission_mode = "full-auto"
+max_iterations = 12
+
+[[turns]]
+text = "Searching for compute_val across the codebase."
+[[turns.tool_calls]]
+id = "c1"
+name = "search_code"
+arguments = '{"query": "compute_val"}'
+[turns.usage]
+prompt_tokens = 410
+completion_tokens = 30
+total_tokens = 440
+
+[[turns]]
+text = "Updating compute_val to calculate_total in all three files."
+[[turns.tool_calls]]
+id = "c2"
+name = "edit_file"
+arguments = '{"path": "core.py", "old_str": "compute_val", "new_str": "calculate_total", "allow_multi_edit": true}'
+[[turns.tool_calls]]
+id = "c3"
+name = "edit_file"
+arguments = '{"path": "service.py", "old_str": "compute_val", "new_str": "calculate_total", "allow_multi_edit": true}'
+[[turns.tool_calls]]
+id = "c4"
+name = "edit_file"
+arguments = '{"path": "test_suite.py", "old_str": "compute_val", "new_str": "calculate_total", "allow_multi_edit": true}'
+[turns.usage]
+prompt_tokens = 620
+completion_tokens = 95
+total_tokens = 715
+
+[[turns]]
+text = "Running tests to verify the rename."
+[[turns.tool_calls]]
+id = "c5"
+name = "run_tests"
+arguments = '{}'
+[turns.usage]
+prompt_tokens = 840
+completion_tokens = 25
+total_tokens = 865
+
+[[turns]]
+text = "Renamed `compute_val` to `calculate_total` across `core.py`, `service.py`, and `test_suite.py`."
+[turns.usage]
+prompt_tokens = 930
+completion_tokens = 30
+total_tokens = 960
+
+[success]
+command = "pytest -q"
+files_changed = ["core.py", "service.py", "test_suite.py"]

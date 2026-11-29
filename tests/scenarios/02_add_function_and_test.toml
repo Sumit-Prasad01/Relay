@@ -1,0 +1,69 @@
+name = "02_add_function_and_test"
+description = "Add a new power() function in calculator.py and a unit test in test_calc.py"
+fixture = "tests/fixtures/sample_repo"
+prompt = "Add a power(a, b) function to calculator.py and add a unit test in test_calc.py."
+permission_mode = "full-auto"
+max_iterations = 10
+
+[[turns]]
+text = "Reading calculator.py and test_calc.py."
+[[turns.tool_calls]]
+id = "c1"
+name = "read_file"
+arguments = '{"path": "calculator.py"}'
+[[turns.tool_calls]]
+id = "c2"
+name = "read_file"
+arguments = '{"path": "test_calc.py"}'
+[turns.usage]
+prompt_tokens = 430
+completion_tokens = 40
+total_tokens = 470
+
+[[turns]]
+text = "Adding power() and test_power()."
+[[turns.tool_calls]]
+id = "c3"
+name = "edit_file"
+arguments = '{"path": "calculator.py", "old_str": "    return a / b", "new_str": "    return a / b\n\ndef power(a: float, b: float) -> float:\n    return a ** b"}'
+[[turns.tool_calls]]
+id = "c4"
+name = "edit_file"
+arguments = '{"path": "test_calc.py", "old_str": "from calculator import add, subtract, multiply, divide", "new_str": "from calculator import add, subtract, multiply, divide, power"}'
+[turns.usage]
+prompt_tokens = 680
+completion_tokens = 85
+total_tokens = 765
+
+[[turns]]
+text = "Adding test_power to test_calc.py and running tests."
+[[turns.tool_calls]]
+id = "c5"
+name = "edit_file"
+arguments = '{"path": "test_calc.py", "old_str": "    with pytest.raises(ValueError):\n        divide(10, 0)", "new_str": "    with pytest.raises(ValueError):\n        divide(10, 0)\n\ndef test_power():\n    assert power(2, 3) == 8"}'
+[turns.usage]
+prompt_tokens = 840
+completion_tokens = 60
+total_tokens = 900
+
+[[turns]]
+text = "Running test suite."
+[[turns.tool_calls]]
+id = "c6"
+name = "run_tests"
+arguments = '{}'
+[turns.usage]
+prompt_tokens = 930
+completion_tokens = 25
+total_tokens = 955
+
+[[turns]]
+text = "Added `power()` to `calculator.py` and `test_power()` to `test_calc.py`. All tests pass."
+[turns.usage]
+prompt_tokens = 1020
+completion_tokens = 25
+total_tokens = 1045
+
+[success]
+command = "pytest -q"
+files_changed = ["calculator.py", "test_calc.py"]

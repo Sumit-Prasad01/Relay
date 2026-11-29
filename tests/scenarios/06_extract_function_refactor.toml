@@ -1,0 +1,55 @@
+name = "06_extract_function_refactor"
+description = "Extract positive-filtering helper in core.py while keeping all tests green"
+fixture = "tests/fixtures/multi_module_repo"
+prompt = "Refactor core.py by extracting a _positive_numbers(items) helper used by both compute_val and build_summary."
+permission_mode = "full-auto"
+max_iterations = 10
+
+[[turns]]
+text = "Reading core.py to inspect duplicate positive-number filtering."
+[[turns.tool_calls]]
+id = "c1"
+name = "read_file"
+arguments = '{"path": "core.py"}'
+[turns.usage]
+prompt_tokens = 410
+completion_tokens = 30
+total_tokens = 440
+
+[[turns]]
+text = "Extracting _positive_numbers helper in core.py."
+[[turns.tool_calls]]
+id = "c2"
+name = "edit_file"
+arguments = '{"path": "core.py", "old_str": "def compute_val(items: List[int]) -> int:\n    \"\"\"Return the sum of positive integers.\"\"\"\n    return sum(x for x in items if x > 0)", "new_str": "def _positive_numbers(items: List[int]) -> List[int]:\n    return [x for x in items if x > 0]\n\n\ndef compute_val(items: List[int]) -> int:\n    \"\"\"Return the sum of positive integers.\"\"\"\n    return sum(_positive_numbers(items))"}'
+[[turns.tool_calls]]
+id = "c3"
+name = "edit_file"
+arguments = '{"path": "core.py", "old_str": "    count = len([x for x in items if x > 0])", "new_str": "    count = len(_positive_numbers(items))"}'
+[turns.usage]
+prompt_tokens = 650
+completion_tokens = 85
+total_tokens = 735
+
+[[turns]]
+text = "Running pytest to confirm refactor preserves behavior."
+[[turns.tool_calls]]
+id = "c4"
+name = "run_tests"
+arguments = '{}'
+[turns.usage]
+prompt_tokens = 820
+completion_tokens = 25
+total_tokens = 845
+
+[[turns]]
+text = "Extracted `_positive_numbers` in `core.py` and verified all tests pass."
+[turns.usage]
+prompt_tokens = 910
+completion_tokens = 25
+total_tokens = 935
+
+[success]
+command = "pytest -q"
+files_changed = ["core.py"]
+files_unchanged = ["test_suite.py"]

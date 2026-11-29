@@ -1,0 +1,76 @@
+name = "10_large_output_test_run"
+description = "Large-output scenario: test run emits thousands of lines before failure summary"
+fixture = "tests/fixtures/sample_repo"
+prompt = "Run the verbose diagnostic test script, inspect the failure at the end, and fix calculator.py."
+permission_mode = "full-auto"
+max_iterations = 10
+
+[setup]
+replacements = [
+  { path = "calculator.py", old = "return a * b", new = "return a + b" }
+]
+[setup.write_files]
+"test_verbose.py" = """
+from calculator import multiply
+
+def test_large_output_failure():
+    for i in range(2500):
+        print(f"TRACE_LINE_{i:04d}: checking intermediate invariant payload padding xxxxxxxx")
+    assert multiply(3, 4) == 12
+"""
+
+[[turns]]
+text = "Running verbose pytest suite."
+[[turns.tool_calls]]
+id = "c1"
+name = "run_tests"
+arguments = '{"command": "pytest test_verbose.py -s"}'
+[turns.usage]
+prompt_tokens = 420
+completion_tokens = 35
+total_tokens = 455
+
+[[turns]]
+text = "Reading calculator.py to fix multiply."
+[[turns.tool_calls]]
+id = "c2"
+name = "read_file"
+arguments = '{"path": "calculator.py"}'
+[turns.usage]
+prompt_tokens = 4200
+completion_tokens = 35
+total_tokens = 4235
+
+[[turns]]
+text = "Fixing multiply() in calculator.py."
+[[turns.tool_calls]]
+id = "c3"
+name = "edit_file"
+arguments = '{"path": "calculator.py", "old_str": "def multiply(a: float, b: float) -> float:\n    return a + b", "new_str": "def multiply(a: float, b: float) -> float:\n    return a * b"}'
+[turns.usage]
+prompt_tokens = 4500
+completion_tokens = 55
+total_tokens = 4555
+
+[[turns]]
+text = "Re-running full test suite."
+[[turns.tool_calls]]
+id = "c4"
+name = "run_tests"
+arguments = '{}'
+[turns.usage]
+prompt_tokens = 4700
+completion_tokens = 25
+total_tokens = 4725
+
+[[turns]]
+text = "Fixed `multiply()` in `calculator.py` after diagnosing the large-output test failure."
+[turns.usage]
+prompt_tokens = 4850
+completion_tokens = 25
+total_tokens = 4875
+
+[success]
+command = "pytest -q"
+files_changed = ["calculator.py"]
+files_unchanged = ["test_calc.py", "test_verbose.py"]

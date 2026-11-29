@@ -44,3 +44,7 @@ ignore = ["N999"]
 testpaths = ["tests"]
 asyncio_mode = "strict"
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "eval: deterministic evaluation harness scenarios",
+    "live: live provider evaluation scenarios (excluded by default)",
+]

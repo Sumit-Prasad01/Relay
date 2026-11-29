@@ -218,3 +218,6 @@ __marimo__/
 .streamlit/secrets.toml
 implementation_plan.md
 Relay_Tool_Call_Rendering_Implementation_Guide.md
+RELAY_TOKEN_OPTIMIZATION_PLAN.md
+RELAY_HARNESS_IMPROVEMENT_PLAN.md
+.github/

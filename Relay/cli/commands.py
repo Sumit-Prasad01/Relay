@@ -45,6 +45,7 @@ config_app = typer.Typer(help="Manage configuration")
 provider_app = typer.Typer(help="Manage providers and credentials")
 models_app = typer.Typer(help="Manage models")
 sessions_app = typer.Typer(help="Manage conversation sessions")
+eval_app = typer.Typer(help="Run and compare evaluation scenarios")
 
 
 def init_command(
@@ -870,3 +871,80 @@ def plan_command(
         workspace=workspace,
         permission_mode="plan",
     )
+
+
+@eval_app.command("run")
+def eval_run(
+    scenario: Optional[str] = typer.Option(None, "--scenario", "-s", help="Filter to a specific scenario name"),
+    provider: Optional[str] = typer.Option(None, "--provider", "-p", help="Live provider override"),
+    model: Optional[str] = typer.Option(None, "--model", "-m", help="Live model override"),
+    live: bool = typer.Option(False, "--live", help="Include live scenarios"),
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="Write JSON evaluation report to path"),
+) -> None:
+    """Execute evaluation scenarios and report metrics."""
+    from rich import box
+    from rich.table import Table
+    from Relay.evals.runner import run_eval_suite
+
+    report = asyncio.run(
+        run_eval_suite(
+            include_live=live,
+            name_filter=scenario,
+            live_provider=provider,
+            live_model=model,
+        )
+    )
+
+    if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        console.print(f"[{SUCCESS}]Evaluation report written to {out}[/{SUCCESS}]")
+
+    table = Table(
+        title=f"Relay Evaluation Report ({report.summary.passed}/{report.summary.total} passed)",
+        title_style="bold #f8fafc",
+        box=box.ROUNDED,
+        border_style=BORDER,
+        header_style=f"bold {ACCENT}",
+    )
+    table.add_column("Scenario", style="bold #f8fafc")
+    table.add_column("Status", justify="center")
+    table.add_column("Iter", justify="right")
+    table.add_column("Tools", justify="right")
+    table.add_column("In/Out Tok", justify="right")
+    table.add_column("EditFail", justify="right")
+    table.add_column("Time(s)", justify="right")
+
+    for r in report.scenarios:
+        status_cell = f"[{SUCCESS}]PASS[/{SUCCESS}]" if r.success else f"[{ERROR}]FAIL[/{ERROR}]"
+        table.add_row(
+            r.name,
+            status_cell,
+            str(r.iterations),
+            str(r.tool_calls),
+            f"{r.tokens.input}/{r.tokens.output}",
+            str(r.edit_failures),
+            f"{r.wall_time_s:.2f}",
+        )
+        if not r.success and r.failure_reasons:
+            console.print(f"[{ERROR}]  {r.name}: {'; '.join(r.failure_reasons)}[/{ERROR}]")
+
+    console.print(table)
+    if report.summary.failed > 0 or report.summary.total == 0:
+        raise typer.Exit(1)
+
+
+@eval_app.command("compare")
+def eval_compare(
+    baseline: Path = typer.Argument(..., help="Baseline evaluation report JSON"),
+    current: Path = typer.Argument(..., help="New evaluation report JSON"),
+) -> None:
+    """Compare two evaluation reports and flag regressions."""
+    from Relay.evals.compare import compare_reports, format_comparison, load_report
+
+    base_report = load_report(baseline)
+    curr_report = load_report(current)
+    cmp = compare_reports(base_report, curr_report)
+    console.print(format_comparison(cmp))
+    if cmp.has_regressions:
+        raise typer.Exit(1)

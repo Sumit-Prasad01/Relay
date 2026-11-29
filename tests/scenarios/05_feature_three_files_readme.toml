@@ -1,0 +1,73 @@
+name = "05_feature_three_files_readme"
+description = "Implement average_positive across core.py, test_suite.py, and README.md"
+fixture = "tests/fixtures/multi_module_repo"
+prompt = "Add average_positive(items) to core.py, add a test in test_suite.py, and document it in README.md."
+permission_mode = "full-auto"
+max_iterations = 12
+
+[[turns]]
+text = "Inspecting existing modules and README.md."
+[[turns.tool_calls]]
+id = "c1"
+name = "read_file"
+arguments = '{"path": "core.py"}'
+[[turns.tool_calls]]
+id = "c2"
+name = "read_file"
+arguments = '{"path": "README.md"}'
+[turns.usage]
+prompt_tokens = 440
+completion_tokens = 40
+total_tokens = 480
+
+[[turns]]
+text = "Implementing average_positive, updating test_suite.py, and updating README.md."
+[[turns.tool_calls]]
+id = "c3"
+name = "edit_file"
+arguments = '{"path": "core.py", "old_str": "    return f\"{label}: total={total}, count={count}\"", "new_str": "    return f\"{label}: total={total}, count={count}\"\n\n\ndef average_positive(items: List[int]) -> float:\n    positives = [x for x in items if x > 0]\n    if not positives:\n        return 0.0\n    return sum(positives) / len(positives)"}'
+[[turns.tool_calls]]
+id = "c4"
+name = "edit_file"
+arguments = '{"path": "test_suite.py", "old_str": "from core import build_summary, compute_val, paginate_items", "new_str": "from core import average_positive, build_summary, compute_val, paginate_items"}'
+[[turns.tool_calls]]
+id = "c5"
+name = "edit_file"
+arguments = '{"path": "README.md", "old_str": "- `core.py`: Core computation and pagination helpers.", "new_str": "- `core.py`: Core computation (`average_positive`), pagination, and summary helpers."}'
+[turns.usage]
+prompt_tokens = 760
+completion_tokens = 125
+total_tokens = 885
+
+[[turns]]
+text = "Adding unit test assertion for average_positive."
+[[turns.tool_calls]]
+id = "c6"
+name = "edit_file"
+arguments = '{"path": "test_suite.py", "old_str": "    assert compute_val([1, -2, 3, 0, 4]) == 8", "new_str": "    assert compute_val([1, -2, 3, 0, 4]) == 8\n    assert average_positive([2, -1, 4]) == 3.0\n    assert average_positive([-5, 0]) == 0.0"}'
+[turns.usage]
+prompt_tokens = 980
+completion_tokens = 75
+total_tokens = 1055
+
+[[turns]]
+text = "Running test suite."
+[[turns.tool_calls]]
+id = "c7"
+name = "run_tests"
+arguments = '{}'
+[turns.usage]
+prompt_tokens = 1100
+completion_tokens = 25
+total_tokens = 1125
+
+[[turns]]
+text = "Implemented `average_positive` in `core.py`, added tests in `test_suite.py`, and documented it in `README.md`."
+[turns.usage]
+prompt_tokens = 1200
+completion_tokens = 30
+total_tokens = 1230
+
+[success]
+command = "pytest -q"
+files_changed = ["core.py", "test_suite.py", "README.md"]
