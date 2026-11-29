@@ -371,6 +371,13 @@ async def run_scenario(
                 failure_reasons.append(f"Final assistant output contained forbidden text: {forbidden_text!r}")
 
         replay_warnings = list(getattr(provider, "warnings", []))
+        truncated_count = sum(
+            1
+            for e in events
+            if e.event_type in ("tool_call_completed", "tool_call_failed")
+            and e.tool_result is not None
+            and bool(e.tool_result.metadata.get("truncated"))
+        )
 
         # Aggregate per-iteration token breakdown events from EventStore
         tb_events = [
@@ -434,6 +441,7 @@ async def run_scenario(
                 peak_context=peak_context,
                 turn_spend=state.turn_spend_tokens,
                 breakdown=breakdown_totals,
+                truncated_count=truncated_count,
             ),
             invalid_tool_calls=invalid_tool_calls,
             denied_calls=denied_calls,

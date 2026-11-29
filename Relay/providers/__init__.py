@@ -2,6 +2,7 @@
 
 from Relay.providers.base import (
     BaseProvider,
+    CapabilityStatus,
     LLMProvider,
     MessageRole,
     ModelCapabilities,
@@ -23,6 +24,7 @@ from Relay.providers.registry import ProviderRegistry
 __all__ = [
     "BaseProvider",
     "CapabilityRegistry",
+    "CapabilityStatus",
     "LLMProvider",
     "MessageRole",
     "ModelCapabilities",

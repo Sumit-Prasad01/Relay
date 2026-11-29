@@ -4,7 +4,7 @@ import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import AsyncIterator, Dict, List, Tuple
+from typing import AsyncIterator, Dict, List, Optional, Tuple
 
 from Relay.agent.events import AgentEvent
 from Relay.agent.messages import (
@@ -16,7 +16,7 @@ from Relay.agent.messages import (
 from Relay.agent.retries import RetryPolicy
 from Relay.agent.state import AgentState
 from Relay.agent.stop_conditions import StopConditionEvaluator
-from Relay.config.schemas import RootConfig
+from Relay.config.schemas import RootConfig, ToolLimitsConfig
 from Relay.context.builder import ContextBuilder
 from Relay.context.tokenizer import TokenEstimator
 from Relay.providers.base import LLMProvider, ModelRequest, ToolCall, UsageInfo
@@ -37,6 +37,7 @@ class ToolExecutionContext:
     session_id: str
     session_store: SessionStore
     snapshots: SnapshotManager
+    tool_limits: Optional[ToolLimitsConfig] = None
 
 
 class AgentLoop:
@@ -95,6 +96,7 @@ class AgentLoop:
             session_id=state.session_id,
             session_store=self.session_store,
             snapshots=SnapshotManager(state.workspace_root),
+            tool_limits=self.config.tools.limits,
         )
 
         # 2. Agent cycle
@@ -457,11 +459,18 @@ class AgentLoop:
                     context=tool_exec_context,
                 )
 
-                # Record tool result in database
+                # Record full tool result in database while model receives truncated content
+                full_output = (
+                    tool_result.raw_content
+                    if tool_result.raw_content is not None
+                    else tool_result.content
+                )
+                redaction_meta = json.dumps(tool_result.metadata) if tool_result.metadata else None
                 self.session_store.record_tool_result(
                     call_id=call_id,
-                    output=tool_result.content,
+                    output=full_output,
                     exit_code=tool_result.exit_code,
+                    redaction_metadata=redaction_meta,
                 )
 
                 if tool_result.success:

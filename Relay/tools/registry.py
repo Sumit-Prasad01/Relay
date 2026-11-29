@@ -95,6 +95,8 @@ class ToolRegistry:
             duration_ms = int((time.time() - start_time) * 1000)
             result.duration_ms = duration_ms
             result.content = redact_secrets(result.content)
+            if result.raw_content is not None:
+                result.raw_content = redact_secrets(result.raw_content)
             return result
         except Exception as e:
             duration_ms = int((time.time() - start_time) * 1000)

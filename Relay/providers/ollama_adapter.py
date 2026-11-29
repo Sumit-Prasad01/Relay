@@ -50,20 +50,43 @@ class OllamaProvider(OpenAICompatibleProvider):
                 )
 
     async def list_models(self) -> List[ModelInfo]:
-        """Fetch models installed in local Ollama instance."""
+        """Fetch models installed in local Ollama instance and inspect capabilities dynamically."""
         async with httpx.AsyncClient(timeout=5.0) as client:
             try:
                 res = await client.get(f"{self.raw_base_url}/api/tags")
                 if res.status_code == 200:
                     data = res.json()
-                    return [
-                        ModelInfo(
-                            id=m["name"],
-                            name=m["name"],
-                            capabilities=self.get_capabilities(m["name"]),
+                    results: List[ModelInfo] = []
+                    for m in data.get("models", []):
+                        model_name = m["name"]
+                        meta = dict(m)
+                        try:
+                            show_res = await client.post(
+                                f"{self.raw_base_url}/api/show",
+                                json={"name": model_name},
+                                timeout=2.0,
+                            )
+                            if getattr(show_res, "status_code", None) == 200:
+                                show_data = show_res.json()
+                                if isinstance(show_data, dict):
+                                    meta.update(show_data)
+                        except Exception:
+                            pass
+
+                        caps = self.capabilities_registry.register_from_metadata(
+                            provider="ollama",
+                            model_id=model_name,
+                            metadata=meta,
                         )
-                        for m in data.get("models", [])
-                    ]
+                        results.append(
+                            ModelInfo(
+                                id=model_name,
+                                name=model_name,
+                                context_length=caps.max_context_tokens,
+                                capabilities=caps,
+                            )
+                        )
+                    return results
             except Exception:
                 pass
         return []

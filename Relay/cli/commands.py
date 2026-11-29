@@ -265,12 +265,31 @@ def models_list(
 
         for m in models:
             caps = m.capabilities or p_instance.get_capabilities(m.id)
-            tools_str = f"[{SUCCESS}]✓ Yes[/{SUCCESS}]" if caps.tool_calling else f"[{DIM}]— No[/{DIM}]"
-            ctx_str = f"{caps.max_context_tokens:,}" if caps.max_context_tokens else "(unknown)"
+            tc_status = caps.status_of("tool_calling")
+            if tc_status == "supported":
+                tools_str = f"[{SUCCESS}]✓ Yes[/{SUCCESS}]"
+            elif tc_status == "unsupported":
+                tools_str = f"[{DIM}]— No[/{DIM}]"
+            else:
+                tools_str = f"[{WARNING}]? Unknown[/{WARNING}]"
+            ctx_val = m.context_length or caps.max_context_tokens
+            ctx_str = f"{ctx_val:,}" if ctx_val else "(unknown)"
             table.add_row(m.id, tools_str, ctx_str)
 
         if not models:
-            table.add_row(cfg.providers[p_name].model, f"[{SUCCESS}]✓ Yes[/{SUCCESS}]", "128,000")
+            fallback_model = cfg.providers[p_name].model
+            if fallback_model:
+                caps = p_instance.get_capabilities(fallback_model)
+                tc_status = caps.status_of("tool_calling")
+                tools_str = (
+                    f"[{SUCCESS}]✓ Yes[/{SUCCESS}]"
+                    if tc_status == "supported"
+                    else f"[{DIM}]— No[/{DIM}]"
+                    if tc_status == "unsupported"
+                    else f"[{WARNING}]? Unknown[/{WARNING}]"
+                )
+                ctx_str = f"{caps.max_context_tokens:,}" if caps.max_context_tokens else "(unknown)"
+                table.add_row(fallback_model, tools_str, ctx_str)
 
         console.print(table)
         return

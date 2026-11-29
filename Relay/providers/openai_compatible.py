@@ -288,19 +288,38 @@ class OpenAICompatibleProvider(BaseProvider):
         client = self._get_client()
         try:
             models = await client.models.list()
-            return [
-                ModelInfo(
-                    id=m.id,
-                    name=m.id,
-                    capabilities=self.get_capabilities(m.id),
+            result: List[ModelInfo] = []
+            for m in (models.data or []):
+                raw_meta: Dict[str, Any] = {}
+                if hasattr(m, "model_dump"):
+                    raw_meta = m.model_dump()
+                elif isinstance(m, dict):
+                    raw_meta = dict(m)
+                extra = getattr(m, "model_extra", None)
+                if isinstance(extra, dict):
+                    for k, v in extra.items():
+                        raw_meta.setdefault(k, v)
+
+                caps = self.capabilities_registry.register_from_metadata(
+                    provider=self.name,
+                    model_id=m.id,
+                    metadata=raw_meta,
                 )
-                for m in (models.data or [])
-            ]
+                result.append(
+                    ModelInfo(
+                        id=m.id,
+                        name=str(raw_meta.get("name") or m.id),
+                        context_length=caps.max_context_tokens,
+                        capabilities=caps,
+                        description=raw_meta.get("description"),
+                    )
+                )
+            return result
         except Exception:
             return []
 
     def get_capabilities(self, model: str) -> ModelCapabilities:
-        return self.capabilities_registry.get_capabilities(model)
+        return self.capabilities_registry.get_capabilities(model, provider=self.name)
 
     def _handle_api_error(self, e: Exception) -> None:
         err_msg = str(e).lower()

@@ -247,14 +247,59 @@ class AnthropicProvider(BaseProvider):
             return ProviderHealth(healthy=False, provider="anthropic", message=str(e))
 
     async def list_models(self) -> List[ModelInfo]:
+        if self.api_key:
+            url = f"{self.base_url.rstrip('/')}/models"
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    res = await client.get(url, headers=self._headers())
+                    if res.status_code == 200:
+                        data = res.json()
+                        discovered: List[ModelInfo] = []
+                        for item in data.get("data", []):
+                            m_id = item.get("id")
+                            if not m_id:
+                                continue
+                            caps = self.capabilities_registry.register_from_metadata(
+                                provider="anthropic",
+                                model_id=m_id,
+                                metadata=item,
+                            )
+                            discovered.append(
+                                ModelInfo(
+                                    id=m_id,
+                                    name=item.get("display_name") or m_id,
+                                    context_length=caps.max_context_tokens,
+                                    capabilities=caps,
+                                )
+                            )
+                        if discovered:
+                            return discovered
+            except Exception:
+                pass
+
         return [
-            ModelInfo(id="claude-3-5-sonnet-20241022", name="Claude 3.5 Sonnet", capabilities=self.get_capabilities("claude-3-5-sonnet-20241022")),
-            ModelInfo(id="claude-3-5-haiku-20241022", name="Claude 3.5 Haiku", capabilities=self.get_capabilities("claude-3-5-haiku-20241022")),
-            ModelInfo(id="claude-3-opus-20240229", name="Claude 3 Opus", capabilities=self.get_capabilities("claude-3-opus-20240229")),
+            ModelInfo(
+                id="claude-3-5-sonnet-20241022",
+                name="Claude 3.5 Sonnet",
+                context_length=self.get_capabilities("claude-3-5-sonnet-20241022").max_context_tokens,
+                capabilities=self.get_capabilities("claude-3-5-sonnet-20241022"),
+            ),
+            ModelInfo(
+                id="claude-3-5-haiku-20241022",
+                name="Claude 3.5 Haiku",
+                context_length=self.get_capabilities("claude-3-5-haiku-20241022").max_context_tokens,
+                capabilities=self.get_capabilities("claude-3-5-haiku-20241022"),
+            ),
+            ModelInfo(
+                id="claude-3-opus-20240229",
+                name="Claude 3 Opus",
+                context_length=self.get_capabilities("claude-3-opus-20240229").max_context_tokens,
+                capabilities=self.get_capabilities("claude-3-opus-20240229"),
+            ),
         ]
 
     def get_capabilities(self, model: str) -> ModelCapabilities:
-        return self.capabilities_registry.get_capabilities(model)
+        return self.capabilities_registry.get_capabilities(model, provider="anthropic")
 
     @staticmethod
     def _parse_usage(usage_data: Dict[str, Any]) -> UsageInfo:

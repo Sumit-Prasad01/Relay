@@ -44,6 +44,25 @@ class StorageConfig(BaseModel):
     session_retention_days: int = 90
 
 
+class ToolLimitsConfig(BaseModel):
+    enabled: bool = True
+    read_file_default_lines: int = Field(default=250, ge=1)
+    search_max_matches: int = Field(default=50, ge=1)
+    list_files_max_entries: int = Field(default=200, ge=1)
+    list_files_max_depth: int = Field(default=4, ge=1)
+    command_max_chars: int = Field(default=20_000, ge=500)
+    command_max_lines: int = Field(default=200, ge=10)
+    test_max_chars: int = Field(default=15_000, ge=500)
+    git_diff_max_chars: int = Field(default=20_000, ge=500)
+    git_log_max_commits: int = Field(default=30, ge=1)
+    line_max_width: int = Field(default=400, ge=40)
+    minified_line_threshold: int = Field(default=2000, ge=200)
+
+
+class ToolsConfig(BaseModel):
+    limits: ToolLimitsConfig = Field(default_factory=ToolLimitsConfig)
+
+
 class RootConfig(BaseModel):
     default_provider: str = "openrouter"
     default_model: str = "anthropic/claude-3.5-sonnet"
@@ -55,3 +74,4 @@ class RootConfig(BaseModel):
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
     terminal: TerminalConfig = Field(default_factory=TerminalConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
+    tools: ToolsConfig = Field(default_factory=ToolsConfig)

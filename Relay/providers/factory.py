@@ -3,7 +3,7 @@
 from typing import Optional
 from Relay.config.schemas import ProviderConfig
 from Relay.config.secrets import SecretManager
-from Relay.providers.base import LLMProvider
+from Relay.providers.base import LLMProvider, ModelCapabilities
 from Relay.providers.registry import ProviderRegistry
 
 
@@ -24,8 +24,16 @@ def create_provider(
     base_url = config.base_url if config and config.base_url else None
     timeout = config.timeout_seconds if config and config.timeout_seconds else 60.0
 
-    return provider_cls(
+    provider = provider_cls(
         api_key=resolved_api_key,
         base_url=base_url,
         timeout=timeout,
     )
+    if config and isinstance(config.options, dict):
+        raw_caps = config.options.get("model_capabilities")
+        reg = getattr(provider, "capabilities_registry", None)
+        if isinstance(raw_caps, dict) and reg is not None:
+            for model_key, cap_dict in raw_caps.items():
+                if isinstance(cap_dict, dict):
+                    reg._user_overrides[model_key] = ModelCapabilities.model_validate(cap_dict)
+    return provider

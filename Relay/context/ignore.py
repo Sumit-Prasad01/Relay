@@ -49,6 +49,12 @@ DEFAULT_IGNORE_PATTERNS = [
     ".env.*",
     "*.pem",
     "*.key",
+    # Lockfiles & minified assets
+    "package-lock.json",
+    "poetry.lock",
+    "uv.lock",
+    "yarn.lock",
+    "*.min.*",
 ]
 
 

@@ -1,10 +1,11 @@
 """Filesystem inspection and modification tools (Section 8.2)."""
 
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 from Relay.context.ignore import IgnoreRules
 from Relay.security.snapshots import SnapshotManager
 from Relay.tools.base import BaseTool, ToolResult
+from Relay.tools.output_limits import cap_line_width, get_tool_limits
 
 
 class ListFilesTool(BaseTool):
@@ -15,31 +16,47 @@ class ListFilesTool(BaseTool):
         "type": "object",
         "properties": {
             "path": {"type": "string", "description": "Relative directory path (default: root)"},
-            "max_results": {"type": "integer", "description": "Maximum number of files to return", "default": 50},
+            "max_results": {"type": "integer", "description": "Maximum number of entries to return", "default": 200},
         },
     }
 
     def run(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
         workspace_root = Path(getattr(context, "workspace_root", Path.cwd())).resolve()
         ignore_rules = IgnoreRules(workspace_root)
+        limits = get_tool_limits(context)
         rel = arguments.get("path", "") or "."
         target_dir = (workspace_root / rel).resolve()
-        max_results = arguments.get("max_results", 50)
+        requested_max = arguments.get("max_results")
+        if limits.enabled:
+            cap = limits.list_files_max_entries
+            max_results = min(int(requested_max), cap) if requested_max is not None else cap
+        else:
+            max_results = int(requested_max) if requested_max is not None else 200
 
         if not target_dir.is_dir():
             return ToolResult(content=f"Error: Directory '{rel}' not found.", success=False)
 
-        items = []
+        all_items: List[str] = []
         for p in sorted(target_dir.iterdir()):
-            if len(items) >= max_results:
-                break
             if ignore_rules.is_ignored(p):
                 continue
-            item_type = "dir" if p.is_dir() else "file"
-            items.append(f"{p.name}/" if p.is_dir() else p.name)
+            all_items.append(f"{p.name}/" if p.is_dir() else p.name)
 
-        output = "\n".join(items) if items else "(empty directory)"
-        return ToolResult(content=output, success=True)
+        if not all_items:
+            return ToolResult(content="(empty directory)", success=True)
+
+        if len(all_items) > max_results:
+            omitted = len(all_items) - max_results
+            shown = all_items[:max_results]
+            shown.append(f"... [{omitted:,} more entries omitted. Narrow path or increase max_results] ...")
+            return ToolResult(
+                content="\n".join(shown),
+                success=True,
+                raw_content="\n".join(all_items),
+                metadata={"truncated": True, "omitted_entries": omitted},
+            )
+
+        return ToolResult(content="\n".join(all_items), success=True)
 
 
 class ReadFileTool(BaseTool):
@@ -51,7 +68,7 @@ class ReadFileTool(BaseTool):
         "properties": {
             "path": {"type": "string", "description": "Relative file path to read"},
             "offset": {"type": "integer", "description": "Start line (1-indexed)", "default": 1},
-            "limit": {"type": "integer", "description": "Maximum lines to read", "default": 500},
+            "limit": {"type": "integer", "description": "Maximum lines to read", "default": 250},
         },
         "required": ["path"],
     }
@@ -59,6 +76,7 @@ class ReadFileTool(BaseTool):
     def run(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
         workspace_root = Path(getattr(context, "workspace_root", Path.cwd())).resolve()
         file_path = (workspace_root / arguments["path"]).resolve()
+        limits = get_tool_limits(context)
 
         if not file_path.is_file():
             return ToolResult(content=f"Error: File '{arguments['path']}' does not exist.", success=False)
@@ -66,15 +84,76 @@ class ReadFileTool(BaseTool):
         try:
             raw = file_path.read_bytes()
             if b"\x00" in raw[:1024]:
-                return ToolResult(content=f"Error: '{arguments['path']}' is a binary file.", success=False)
+                return ToolResult(
+                    content=f"Error: '{arguments['path']}' is a binary file ({len(raw):,} bytes).",
+                    success=False,
+                )
 
             lines = raw.decode("utf-8", errors="replace").splitlines()
-            offset = max(1, arguments.get("offset", 1)) - 1
-            limit = arguments.get("limit", 500)
-            selected = lines[offset: offset + limit]
+            total_lines = len(lines)
+            explicit_range = (
+                arguments.get("offset") is not None or arguments.get("limit") is not None
+            )
 
-            numbered = [f"{offset + idx + 1:>5} | {line}" for idx, line in enumerate(selected)]
-            return ToolResult(content="\n".join(numbered) or "(empty file)", success=True)
+            if limits.enabled and not explicit_range and lines:
+                max_line_len = max(len(l) for l in lines)
+                if max_line_len > limits.minified_line_threshold:
+                    full_numbered = "\n".join(f"{i + 1:>5} | {l}" for i, l in enumerate(lines))
+                    return ToolResult(
+                        content=(
+                            f"File '{arguments['path']}' appears minified or has oversized lines "
+                            f"({total_lines:,} lines, max line {max_line_len:,} chars). "
+                            "Pass explicit offset and limit to inspect a range."
+                        ),
+                        success=True,
+                        raw_content=full_numbered,
+                        metadata={"truncated": True, "reason": "minified", "omitted_lines": total_lines},
+                    )
+
+            offset = max(1, int(arguments.get("offset") or 1)) - 1
+            if arguments.get("limit") is not None:
+                limit = max(1, int(arguments["limit"]))
+            elif limits.enabled:
+                limit = limits.read_file_default_lines
+            else:
+                limit = max(1, total_lines)
+
+            selected = lines[offset: offset + limit]
+            if not selected:
+                return ToolResult(content="(empty file)" if total_lines == 0 else f"(no lines in range; file has {total_lines} lines)", success=True)
+
+            raw_numbered_selected = [f"{offset + idx + 1:>5} | {line}" for idx, line in enumerate(selected)]
+            if limits.enabled:
+                formatted_lines = [
+                    f"{offset + idx + 1:>5} | {cap_line_width(line, max_width=limits.line_max_width)}"
+                    for idx, line in enumerate(selected)
+                ]
+            else:
+                formatted_lines = raw_numbered_selected
+
+            start_line = offset + 1
+            end_line = offset + len(selected)
+            lines_omitted = max(0, total_lines - len(selected))
+            width_truncated = formatted_lines != raw_numbered_selected
+
+            if lines_omitted > 0:
+                formatted_lines.append(
+                    f"[lines {start_line}-{end_line} of {total_lines}; use offset={end_line + 1} to read more]"
+                )
+            elif total_lines > 0 and limits.enabled:
+                formatted_lines.append(f"[lines {start_line}-{end_line} of {total_lines}]")
+
+            content_out = "\n".join(formatted_lines)
+            if lines_omitted > 0 or width_truncated:
+                full_numbered = "\n".join(f"{i + 1:>5} | {l}" for i, l in enumerate(lines))
+                return ToolResult(
+                    content=content_out,
+                    success=True,
+                    raw_content=full_numbered,
+                    metadata={"truncated": True, "omitted_lines": lines_omitted},
+                )
+
+            return ToolResult(content=content_out, success=True)
         except Exception as e:
             return ToolResult(content=f"Error reading '{arguments['path']}': {e}", success=False)
 

@@ -76,9 +76,13 @@ class CodeSearchEngine:
             if msg_type == "match":
                 payload = data.get("data", {})
                 path_data = payload.get("path", {}).get("text", "")
+                p_obj = Path(path_data)
+                full_p = p_obj if p_obj.is_absolute() else (self.workspace_root / p_obj)
+                if self.ignore_rules.is_ignored(full_p):
+                    continue
                 rel_path = (
-                    Path(path_data).relative_to(self.workspace_root).as_posix()
-                    if Path(path_data).is_absolute()
+                    full_p.resolve().relative_to(self.workspace_root).as_posix()
+                    if full_p.resolve().is_relative_to(self.workspace_root)
                     else path_data
                 )
                 line_no = payload.get("line_number", 0)

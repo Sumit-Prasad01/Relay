@@ -89,6 +89,15 @@ class ModelResponse(BaseModel):
 
 
 ModelEventType = Literal["text_delta", "tool_call_delta", "usage", "completion", "error"]
+CapabilityStatus = Literal["supported", "unsupported", "unknown"]
+CAPABILITY_FEATURES = (
+    "tool_calling",
+    "streaming",
+    "vision",
+    "structured_output",
+    "parallel_tool_calls",
+    "reasoning_controls",
+)
 
 
 class ModelEvent(BaseModel):
@@ -101,14 +110,47 @@ class ModelEvent(BaseModel):
 
 
 class ModelCapabilities(BaseModel):
-    tool_calling: bool = False
-    streaming: bool = True
-    vision: bool = False
-    structured_output: bool = False
-    parallel_tool_calls: bool = False
+    """Tri-state model capabilities: True ('supported'), False ('unsupported'), None ('unknown')."""
+
+    tool_calling: Optional[bool] = None
+    streaming: Optional[bool] = None
+    vision: Optional[bool] = None
+    structured_output: Optional[bool] = None
+    parallel_tool_calls: Optional[bool] = None
     max_context_tokens: Optional[int] = None
     max_output_tokens: Optional[int] = None
-    reasoning_controls: bool = False
+    reasoning_controls: Optional[bool] = None
+    source: str = "unknown"
+
+    def status_of(self, feature: str) -> CapabilityStatus:
+        """Return 'supported', 'unsupported', or 'unknown' for a boolean capability."""
+        val = getattr(self, feature, None)
+        if val is True:
+            return "supported"
+        if val is False:
+            return "unsupported"
+        return "unknown"
+
+    def is_supported(self, feature: str) -> bool:
+        return getattr(self, feature, None) is True
+
+    def is_unsupported(self, feature: str) -> bool:
+        return getattr(self, feature, None) is False
+
+    def is_unknown(self, feature: str) -> bool:
+        return getattr(self, feature, None) is None
+
+    def merge_with(self, fallback: "ModelCapabilities", source: Optional[str] = None) -> "ModelCapabilities":
+        """Fill any unknown (None) fields from a lower-priority capability record."""
+        merged: Dict[str, Any] = self.model_dump()
+        for key in (*CAPABILITY_FEATURES, "max_context_tokens", "max_output_tokens"):
+            if merged.get(key) is None:
+                merged[key] = getattr(fallback, key, None)
+        if source is not None:
+            merged["source"] = source
+        elif merged.get("source") == "unknown" and fallback.source != "unknown":
+            merged["source"] = fallback.source
+        return ModelCapabilities(**merged)
 
 
 class ModelInfo(BaseModel):
