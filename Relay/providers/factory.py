@@ -29,6 +29,8 @@ def create_provider(
         base_url=base_url,
         timeout=timeout,
     )
+    if config and hasattr(provider, "prompt_caching"):
+        provider.prompt_caching = config.prompt_caching
     if config and isinstance(config.options, dict):
         raw_caps = config.options.get("model_capabilities")
         reg = getattr(provider, "capabilities_registry", None)

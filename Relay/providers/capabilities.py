@@ -102,6 +102,8 @@ KNOWN_CAPABILITIES: Dict[str, ModelCapabilities] = {
         parallel_tool_calls=True,
         max_context_tokens=200000,
         max_output_tokens=8192,
+        supports_prompt_caching=True,
+        supports_prompt_caching_explicit=True,
         source="exact_registry",
     ),
     "claude-3-5-haiku-20241022": ModelCapabilities(
@@ -111,6 +113,8 @@ KNOWN_CAPABILITIES: Dict[str, ModelCapabilities] = {
         parallel_tool_calls=True,
         max_context_tokens=200000,
         max_output_tokens=8192,
+        supports_prompt_caching=True,
+        supports_prompt_caching_explicit=True,
         source="exact_registry",
     ),
     "claude-3-opus-20240229": ModelCapabilities(
@@ -119,6 +123,8 @@ KNOWN_CAPABILITIES: Dict[str, ModelCapabilities] = {
         vision=True,
         max_context_tokens=200000,
         max_output_tokens=4096,
+        supports_prompt_caching=True,
+        supports_prompt_caching_explicit=True,
         source="exact_registry",
     ),
     "gemini-1.5-pro": ModelCapabilities(
@@ -209,6 +215,8 @@ FAMILY_RULES: List[FamilyCapabilityRule] = [
             vision=True,
             parallel_tool_calls=True,
             max_context_tokens=200000,
+            supports_prompt_caching=True,
+            supports_prompt_caching_explicit=True,
             source="family_rule",
         ),
     ),
@@ -274,12 +282,12 @@ FAMILY_RULES: List[FamilyCapabilityRule] = [
 
 # Provider-level transport baselines (only fills fields still None/"unknown")
 PROVIDER_DEFAULTS: Dict[str, ModelCapabilities] = {
-    "openai": ModelCapabilities(streaming=True, source="provider_default"),
-    "anthropic": ModelCapabilities(tool_calling=True, streaming=True, source="provider_default"),
-    "groq": ModelCapabilities(streaming=True, source="provider_default"),
-    "gemini": ModelCapabilities(streaming=True, source="provider_default"),
-    "openrouter": ModelCapabilities(streaming=True, source="provider_default"),
-    "ollama": ModelCapabilities(streaming=True, source="provider_default"),
+    "openai": ModelCapabilities(streaming=True, supports_prompt_caching=True, supports_prompt_caching_explicit=False, source="provider_default"),
+    "anthropic": ModelCapabilities(tool_calling=True, streaming=True, supports_prompt_caching=True, supports_prompt_caching_explicit=True, source="provider_default"),
+    "groq": ModelCapabilities(streaming=True, supports_prompt_caching=True, supports_prompt_caching_explicit=False, source="provider_default"),
+    "gemini": ModelCapabilities(streaming=True, supports_prompt_caching=True, supports_prompt_caching_explicit=False, source="provider_default"),
+    "openrouter": ModelCapabilities(streaming=True, supports_prompt_caching_explicit=False, source="provider_default"),
+    "ollama": ModelCapabilities(streaming=True, supports_prompt_caching=True, supports_prompt_caching_explicit=False, source="provider_default"),
 }
 
 

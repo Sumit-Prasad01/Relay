@@ -26,9 +26,16 @@ class AnthropicProvider(BaseProvider):
     DEFAULT_BASE_URL = "https://api.anthropic.com/v1"
     API_VERSION = "2026-10-21"
 
-    def __init__(self, api_key: Optional[str] = None, base_url: Optional[str] = None, timeout: float = 60.0):
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
+        timeout: float = 60.0,
+        prompt_caching: bool = True,
+    ):
         super().__init__(name="anthropic", base_url=base_url or self.DEFAULT_BASE_URL, api_key=api_key, timeout=timeout)
         self.capabilities_registry = CapabilityRegistry()
+        self.prompt_caching = prompt_caching
 
     def _headers(self) -> Dict[str, str]:
         return {
@@ -36,6 +43,19 @@ class AnthropicProvider(BaseProvider):
             "anthropic-version": self.API_VERSION,
             "content-type": "application/json",
         }
+
+    @staticmethod
+    def _attach_cache_control(msg: Dict[str, Any]) -> None:
+        """Attach Anthropic ephemeral cache_control to a message's last content block."""
+        content = msg.get("content")
+        if isinstance(content, str):
+            msg["content"] = [
+                {"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}
+            ]
+        elif isinstance(content, list) and content:
+            last_block = dict(content[-1])
+            last_block["cache_control"] = {"type": "ephemeral"}
+            content[-1] = last_block
 
     def _convert_request(self, request: ModelRequest) -> Dict[str, Any]:
         system_prompts = []
@@ -45,16 +65,15 @@ class AnthropicProvider(BaseProvider):
             if m.role == "system":
                 system_prompts.append(m.content)
             elif m.role == "tool":
-                messages_payload.append({
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": m.tool_call_id or "",
-                            "content": m.content,
-                        }
-                    ],
-                })
+                block = {
+                    "type": "tool_result",
+                    "tool_use_id": m.tool_call_id or "",
+                    "content": m.content,
+                }
+                if messages_payload and messages_payload[-1]["role"] == "user" and isinstance(messages_payload[-1]["content"], list):
+                    messages_payload[-1]["content"].append(block)
+                else:
+                    messages_payload.append({"role": "user", "content": [block]})
             elif m.role == "assistant" and m.tool_calls:
                 content_blocks: List[Dict[str, Any]] = []
                 if m.content:
@@ -70,25 +89,50 @@ class AnthropicProvider(BaseProvider):
             else:
                 messages_payload.append({"role": m.role, "content": m.content})
 
+        caps = self.get_capabilities(request.model)
+        use_explicit_cache = self.prompt_caching and caps.is_supported("supports_prompt_caching_explicit")
+        breakpoints_used = 0
+
         payload: Dict[str, Any] = {
             "model": request.model,
             "messages": messages_payload,
             "max_tokens": request.max_output_tokens or 4096,
         }
         if system_prompts:
-            payload["system"] = "\n\n".join(system_prompts)
+            joined_system = "\n\n".join(system_prompts)
+            if use_explicit_cache and breakpoints_used < 4:
+                payload["system"] = [
+                    {
+                        "type": "text",
+                        "text": joined_system,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ]
+                breakpoints_used += 1
+            else:
+                payload["system"] = joined_system
         if request.temperature is not None:
             payload["temperature"] = request.temperature
 
         if request.tools:
-            payload["tools"] = [
+            sorted_tools = sorted(request.tools, key=lambda t: t.name)
+            tools_payload = [
                 {
                     "name": t.name,
                     "description": t.description,
-                    "input_schema": t.parameters,
+                    "input_schema": json.loads(json.dumps(t.parameters, sort_keys=True)),
                 }
-                for t in request.tools
+                for t in sorted_tools
             ]
+            if use_explicit_cache and breakpoints_used < 4:
+                tools_payload[-1]["cache_control"] = {"type": "ephemeral"}
+                breakpoints_used += 1
+            payload["tools"] = tools_payload
+
+        # Breakpoint on last stable message block (before the trailing volatile message)
+        if use_explicit_cache and breakpoints_used < 4 and len(messages_payload) >= 2:
+            self._attach_cache_control(messages_payload[-2])
+            breakpoints_used += 1
 
         return payload
 

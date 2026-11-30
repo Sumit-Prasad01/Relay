@@ -1,6 +1,7 @@
 """OpenAI-compatible base adapter used by Groq, OpenRouter, OpenAI, and Gemini."""
 
 import asyncio
+import json
 from typing import Any, AsyncIterator, Dict, List, Optional
 from openai import AsyncOpenAI
 import httpx
@@ -118,16 +119,17 @@ class OpenAICompatibleProvider(BaseProvider):
     def _convert_tools(self, tools: Optional[List[Any]]) -> Optional[List[Dict[str, Any]]]:
         if not tools:
             return None
+        sorted_tools = sorted(tools, key=lambda t: t.name)
         return [
             {
                 "type": "function",
                 "function": {
                     "name": t.name,
                     "description": t.description,
-                    "parameters": t.parameters,
+                    "parameters": json.loads(json.dumps(t.parameters, sort_keys=True)),
                 },
             }
-            for t in tools
+            for t in sorted_tools
         ]
 
     async def generate(self, request: ModelRequest) -> ModelResponse:

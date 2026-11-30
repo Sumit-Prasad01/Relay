@@ -24,17 +24,17 @@ class ToolRegistry:
         return self._tools.get(name)
 
     def list_tools(self) -> List[BaseTool]:
-        return list(self._tools.values())
+        return sorted(self._tools.values(), key=lambda t: t.name)
 
     def get_schemas(self) -> List[ToolDefinition]:
-        """Convert registered tools to provider ToolDefinitions."""
+        """Convert registered tools to provider ToolDefinitions in deterministic name order."""
         return [
             ToolDefinition(
                 name=t.name,
                 description=t.description,
                 parameters=t.parameters,
             )
-            for t in self._tools.values()
+            for t in self.list_tools()
         ]
 
     def execute(self, name: str, arguments: Dict[str, Any], context: Any) -> ToolResult:

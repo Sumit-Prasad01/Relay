@@ -14,7 +14,7 @@ def estimate_tokens(text: str) -> int:
 
 
 _INJECTED_BLOCK_RE = re.compile(
-    r"<(project-instructions|environment|skills|retrieved-context)\b[^>]*>.*?</\1>",
+    r"<(project-instructions|environment|runtime-context|skills|retrieved-context)\b[^>]*>.*?</\1>",
     re.DOTALL,
 )
 

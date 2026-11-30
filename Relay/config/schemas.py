@@ -24,6 +24,7 @@ class ProviderConfig(BaseModel):
     base_url: Optional[str] = None
     api_version: Optional[str] = None
     timeout_seconds: int = 60
+    prompt_caching: bool = True
     options: Dict[str, Any] = Field(default_factory=dict)
 
 
@@ -63,6 +64,17 @@ class ToolsConfig(BaseModel):
     limits: ToolLimitsConfig = Field(default_factory=ToolLimitsConfig)
 
 
+class ElisionConfig(BaseModel):
+    enabled: bool = True
+    keep_recent_messages: int = Field(default=8, ge=0)
+    elide_min_chars: int = Field(default=600, ge=50)
+    elide_batch_size: int = Field(default=6, ge=1)
+
+
+class ContextConfig(BaseModel):
+    elision: ElisionConfig = Field(default_factory=ElisionConfig)
+
+
 class RootConfig(BaseModel):
     default_provider: str = "openrouter"
     default_model: str = "anthropic/claude-3.5-sonnet"
@@ -75,3 +87,4 @@ class RootConfig(BaseModel):
     terminal: TerminalConfig = Field(default_factory=TerminalConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
+    context: ContextConfig = Field(default_factory=ContextConfig)

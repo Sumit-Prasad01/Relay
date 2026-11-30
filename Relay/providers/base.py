@@ -97,6 +97,8 @@ CAPABILITY_FEATURES = (
     "structured_output",
     "parallel_tool_calls",
     "reasoning_controls",
+    "supports_prompt_caching",
+    "supports_prompt_caching_explicit",
 )
 
 
@@ -120,6 +122,8 @@ class ModelCapabilities(BaseModel):
     max_context_tokens: Optional[int] = None
     max_output_tokens: Optional[int] = None
     reasoning_controls: Optional[bool] = None
+    supports_prompt_caching: Optional[bool] = None
+    supports_prompt_caching_explicit: Optional[bool] = None
     source: str = "unknown"
 
     def status_of(self, feature: str) -> CapabilityStatus:

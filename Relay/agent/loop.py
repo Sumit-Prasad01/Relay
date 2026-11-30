@@ -18,6 +18,7 @@ from Relay.agent.state import AgentState
 from Relay.agent.stop_conditions import StopConditionEvaluator
 from Relay.config.schemas import RootConfig, ToolLimitsConfig
 from Relay.context.builder import ContextBuilder
+from Relay.context.elision import ElisionState
 from Relay.context.tokenizer import TokenEstimator
 from Relay.providers.base import LLMProvider, ModelRequest, ToolCall, UsageInfo
 from Relay.security.snapshots import SnapshotManager
@@ -114,7 +115,10 @@ class AgentLoop:
         mutating_tools = {"write_file", "edit_file", "apply_patch", "run_command", "git_commit", "git_branch", "run_tests"}
         read_cache: Dict[Tuple[str, str], str] = {}
         failed_calls: set[Tuple[str, str]] = set()
+        elision_state = ElisionState()
         consecutive_all_duplicate_iters = 0
+        consecutive_zero_cache_iters = 0
+        turn_iter = 0
         while True:
             elapsed = time.time() - turn_start_time
             stop_check = StopConditionEvaluator.evaluate(
@@ -136,9 +140,18 @@ class AgentLoop:
                 )
                 break
 
-            # Build system prompt with instructions and environment
+            # Build stable system prompt (positions 1-3) + trailing volatile context (position 5)
             system_prompt = self.context_builder.build_system_prompt(self.base_system_prompt)
-            fitted_messages = self.context_builder.fit_messages(system_prompt, state.messages)
+            volatile_context = self.context_builder.build_volatile_context(
+                changed_files=state.changed_files,
+            )
+            fitted_messages = self.context_builder.fit_messages(
+                system_prompt,
+                state.messages,
+                elision_state=elision_state,
+                volatile_context=volatile_context,
+            )
+            elided_count = getattr(self.context_builder, "last_elided_count", 0)
             tool_schemas = self.tool_registry.get_schemas()
 
             req = ModelRequest(
@@ -268,6 +281,27 @@ class AgentLoop:
                 iter_usage.completion_tokens,
                 iter_usage.cached_tokens,
             )
+            if turn_iter > 0 and not iter_usage.estimated:
+                caps_fn = getattr(self.provider, "get_capabilities", None)
+                supports_cache = False
+                if callable(caps_fn):
+                    try:
+                        caps = caps_fn(state.model_name)
+                        supports_cache = bool(caps and caps.is_supported("supports_prompt_caching"))
+                    except Exception:
+                        supports_cache = False
+                if supports_cache and iter_usage.cached_tokens == 0:
+                    consecutive_zero_cache_iters += 1
+                    if consecutive_zero_cache_iters >= 2:
+                        logger.warning(
+                            "Prompt cache hit ratio was 0%% for %d consecutive iterations on %s/%s; check prefix stability.",
+                            consecutive_zero_cache_iters,
+                            state.provider_name,
+                            state.model_name,
+                        )
+                else:
+                    consecutive_zero_cache_iters = 0
+            turn_iter += 1
             yield AgentEvent(
                 event_type="usage_update",
                 session_id=state.session_id,
@@ -278,6 +312,7 @@ class AgentLoop:
             token_payload = {
                 "turn": state.turn_count,
                 "iteration": state.iteration_count,
+                "elided_count": elided_count,
                 "estimated": breakdown.to_dict(),
                 "reported": iter_usage.model_dump(),
             }
@@ -427,6 +462,7 @@ class AgentLoop:
                         error=err_msg,
                     )
                     t_msg = tool_result_message(call_id, bad_result)
+                    elision_state.invalid_call_ids.add(call_id)
                     state.messages.append(t_msg)
                     stored_tool = serialize_for_storage(t_msg)
                     self.session_store.append_message(
@@ -480,6 +516,14 @@ class AgentLoop:
                         read_cache.clear()
                         failed_calls.clear()
                 else:
+                    if tool_result.error == "user_instructed":
+                        elision_state.instructed_call_ids.add(call_id)
+                    elif tool_result.error in ("user_denied", "permission_denied"):
+                        elision_state.denied_call_ids.add(call_id)
+                    elif tool_result.error in ("invalid_arguments", "tool_not_found"):
+                        elision_state.invalid_call_ids.add(call_id)
+                    else:
+                        elision_state.failed_call_ids.add(call_id)
                     if tc.name not in read_only_tools and tool_result.error != "user_instructed":
                         failed_calls.add(canonical_key)
 

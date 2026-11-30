@@ -41,7 +41,11 @@ class AgentRuntime:
 
         # 3. Context builder
         budget = TokenBudget(max_context_tokens=self.config.agent.max_context_tokens)
-        self.context_builder = ContextBuilder(workspace_root=self.workspace_root, budget=budget)
+        self.context_builder = ContextBuilder(
+            workspace_root=self.workspace_root,
+            budget=budget,
+            elision_config=self.config.context.elision,
+        )
 
         # 4. Snapshots
         self.snapshots = SnapshotManager(workspace_root=self.workspace_root)

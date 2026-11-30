@@ -389,6 +389,7 @@ async def run_scenario(
             int(p.get("estimated", {}).get("total_estimated_prompt_tokens", 0))
             for p in tb_events
         )
+        elided_count = max((int(p.get("elided_count", 0)) for p in tb_events), default=0)
         peak_context = max(
             [
                 max(
@@ -441,6 +442,7 @@ async def run_scenario(
                 peak_context=peak_context,
                 turn_spend=state.turn_spend_tokens,
                 breakdown=breakdown_totals,
+                elided_count=elided_count,
                 truncated_count=truncated_count,
             ),
             invalid_tool_calls=invalid_tool_calls,
