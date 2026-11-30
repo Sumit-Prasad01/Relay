@@ -817,6 +817,15 @@ async def _run_turn_stream(runtime, state, prompt: str) -> None:
                 _stop_spinner()
                 _flush_markdown()
                 console.print(f"[{WARNING}]◆ Modified:[/{WARNING}] [bold #f8fafc]{event.file_path}[/bold #f8fafc]")
+            elif event.event_type == "security_warning":
+                from rich.markup import escape
+                _stop_spinner()
+                _flush_markdown()
+                console.print(
+                    f"[bold {WARNING}]⚠ Security warning:[/bold {WARNING}] "
+                    f"[{WARNING}]{escape(event.message or 'Suspicious untrusted tool output detected.')}[/{WARNING}]"
+                )
+                _start_spinner("Thinking...")
             elif event.event_type == "error":
                 _stop_spinner()
                 _flush_markdown()

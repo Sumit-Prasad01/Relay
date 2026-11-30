@@ -3,6 +3,7 @@
 from pathlib import Path
 from typing import Any, Dict
 from Relay.context.search import CodeSearchEngine
+from Relay.security.permissions import is_safe_file_glob
 from Relay.tools.base import BaseTool, ToolResult
 from Relay.tools.output_limits import cap_line_width, get_tool_limits
 
@@ -24,6 +25,13 @@ class SearchCodeTool(BaseTool):
 
     def run(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
         workspace_root = Path(getattr(context, "workspace_root", Path.cwd())).resolve()
+        file_glob = arguments.get("file_glob")
+        if file_glob is not None and str(file_glob).strip() and not is_safe_file_glob(str(file_glob)):
+            return ToolResult(
+                content=f"Blocked by policy: unsafe file_glob '{file_glob}'.",
+                success=False,
+                error="permission_denied",
+            )
         engine = CodeSearchEngine(workspace_root)
         limits = get_tool_limits(context)
 

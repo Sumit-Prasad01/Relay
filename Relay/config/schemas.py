@@ -75,6 +75,13 @@ class ContextConfig(BaseModel):
     elision: ElisionConfig = Field(default_factory=ElisionConfig)
 
 
+class SecurityConfig(BaseModel):
+    prompt_injection_hardening: bool = True
+    wrap_tool_outputs: bool = True
+    taint_gating: bool = True
+    taint_ttl_iterations: int = Field(default=5, ge=1, le=50)
+
+
 class RootConfig(BaseModel):
     default_provider: str = "openrouter"
     default_model: str = "anthropic/claude-3.5-sonnet"
@@ -88,3 +95,4 @@ class RootConfig(BaseModel):
     storage: StorageConfig = Field(default_factory=StorageConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
     context: ContextConfig = Field(default_factory=ContextConfig)
+    security: SecurityConfig = Field(default_factory=SecurityConfig)

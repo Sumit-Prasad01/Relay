@@ -21,6 +21,7 @@ AgentEventType = Literal[
     "file_changed",
     "usage_update",
     "retry_attempt",
+    "security_warning",
     "turn_completed",
     "stop_condition_met",
     "session_finished",

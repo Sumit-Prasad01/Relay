@@ -3,6 +3,7 @@
 from pathlib import Path
 from typing import Any, Dict, List
 from Relay.context.ignore import IgnoreRules
+from Relay.security.permissions import resolve_workspace_path
 from Relay.security.snapshots import SnapshotManager
 from Relay.tools.base import BaseTool, ToolResult
 from Relay.tools.output_limits import cap_line_width, get_tool_limits
@@ -25,7 +26,9 @@ class ListFilesTool(BaseTool):
         ignore_rules = IgnoreRules(workspace_root)
         limits = get_tool_limits(context)
         rel = arguments.get("path", "") or "."
-        target_dir = (workspace_root / rel).resolve()
+        ok, target_dir, err = resolve_workspace_path(workspace_root, str(rel))
+        if not ok or target_dir is None:
+            return ToolResult(content=f"Blocked by policy: {err}", success=False, error="permission_denied")
         requested_max = arguments.get("max_results")
         if limits.enabled:
             cap = limits.list_files_max_entries
@@ -38,6 +41,12 @@ class ListFilesTool(BaseTool):
 
         all_items: List[str] = []
         for p in sorted(target_dir.iterdir()):
+            if p.is_symlink():
+                try:
+                    if not p.resolve().is_relative_to(workspace_root):
+                        continue
+                except Exception:
+                    continue
             if ignore_rules.is_ignored(p):
                 continue
             all_items.append(f"{p.name}/" if p.is_dir() else p.name)
@@ -75,7 +84,9 @@ class ReadFileTool(BaseTool):
 
     def run(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
         workspace_root = Path(getattr(context, "workspace_root", Path.cwd())).resolve()
-        file_path = (workspace_root / arguments["path"]).resolve()
+        ok, file_path, err = resolve_workspace_path(workspace_root, str(arguments["path"]))
+        if not ok or file_path is None:
+            return ToolResult(content=f"Blocked by policy: {err}", success=False, error="permission_denied")
         limits = get_tool_limits(context)
 
         if not file_path.is_file():
@@ -173,7 +184,9 @@ class WriteFileTool(BaseTool):
 
     def run(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
         workspace_root = Path(getattr(context, "workspace_root", Path.cwd())).resolve()
-        file_path = (workspace_root / arguments["path"]).resolve()
+        ok, file_path, err = resolve_workspace_path(workspace_root, str(arguments["path"]))
+        if not ok or file_path is None:
+            return ToolResult(content=f"Blocked by policy: {err}", success=False, error="permission_denied")
         content = arguments["content"]
 
         # Capture pre-change snapshot

@@ -29,11 +29,42 @@ class AgentState:
     is_finished: bool = False
     finish_reason: Optional[str] = None
     last_error: Optional[str] = None
+    tainted: bool = False
+    taint_iterations_remaining: int = 0
+    taint_reason: Optional[str] = None
+    taint_source: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def add_changed_file(self, path: str) -> None:
         if path not in self.changed_files:
             self.changed_files.append(path)
+
+    def set_taint(
+        self,
+        reason: str,
+        source: Optional[str] = None,
+        ttl_iterations: int = 5,
+    ) -> None:
+        """Mark the session as tainted by untrusted or suspicious tool output."""
+        self.tainted = True
+        self.taint_iterations_remaining = max(1, int(ttl_iterations))
+        self.taint_reason = reason
+        self.taint_source = source
+
+    def decay_taint(self) -> None:
+        """Decrement remaining taint iterations and clear taint once expired."""
+        if not self.tainted:
+            return
+        self.taint_iterations_remaining -= 1
+        if self.taint_iterations_remaining <= 0:
+            self.clear_taint()
+
+    def clear_taint(self) -> None:
+        """Reset active taint state (e.g. on a fresh user message or TTL expiry)."""
+        self.tainted = False
+        self.taint_iterations_remaining = 0
+        self.taint_reason = None
+        self.taint_source = None
 
     def reset_turn_spend(self) -> None:
         self.turn_spend_tokens = 0
@@ -71,5 +102,9 @@ class AgentState:
             "is_finished": self.is_finished,
             "finish_reason": self.finish_reason,
             "last_error": self.last_error,
+            "tainted": self.tainted,
+            "taint_iterations_remaining": self.taint_iterations_remaining,
+            "taint_reason": self.taint_reason,
+            "taint_source": self.taint_source,
             "metadata": dict(self.metadata),
         }

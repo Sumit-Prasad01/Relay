@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from Relay.config.schemas import ElisionConfig
 from Relay.providers.base import ModelMessage, ToolCall
+from Relay.security.injection import unwrap_tool_output_text
 
 _STUB_PREFIXES = (
     "[stale:",
@@ -67,28 +68,29 @@ def _classify_tool_outcome(
     state: ElisionState,
 ) -> str:
     """Classify a tool message outcome as succeeded, failed, denied, instructed, or invalid."""
+    inner = unwrap_tool_output_text(content)
     if call_id in state.instructed_call_ids or (
-        content.startswith("User declined ") and "explicit instructions to follow instead:" in content
+        inner.startswith("User declined ") and "explicit instructions to follow instead:" in inner
     ):
         return "instructed"
     if (
         call_id in state.denied_call_ids
-        or content.startswith("User rejected this tool execution.")
-        or content.startswith("Blocked by policy:")
-        or content.startswith("[denied:")
+        or inner.startswith("User rejected this tool execution.")
+        or inner.startswith("Blocked by policy:")
+        or inner.startswith("[denied:")
     ):
         return "denied"
     if (
         call_id in state.invalid_call_ids
-        or content.startswith("Invalid tool arguments for ")
-        or content.startswith("Error: Unknown tool ")
+        or inner.startswith("Invalid tool arguments for ")
+        or inner.startswith("Error: Unknown tool ")
     ):
         return "invalid"
     if (
         call_id in state.failed_call_ids
-        or content.startswith("Error:")
-        or content.startswith("No changes applied")
-        or content.startswith("Skipped repeated call")
+        or inner.startswith("Error:")
+        or inner.startswith("No changes applied")
+        or inner.startswith("Skipped repeated call")
     ):
         return "failed"
     return "succeeded"
@@ -107,7 +109,7 @@ def _extract_arg_label(tc: Optional[ToolCall]) -> str:
 
 
 def _first_line_preview(text: str, max_len: int = 80) -> str:
-    for line in text.splitlines():
+    for line in unwrap_tool_output_text(text).splitlines():
         s = line.strip()
         if s:
             return s[:max_len] + ("..." if len(s) > max_len else "")

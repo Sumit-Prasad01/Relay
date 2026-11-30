@@ -4,6 +4,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 from Relay.providers.base import ModelMessage, ToolCall
+from Relay.security.injection import wrap_tool_output
 from Relay.tools.base import ToolResult
 
 
@@ -17,11 +18,17 @@ def assistant_message(content: str = "", tool_calls: Optional[List[ToolCall]] = 
     return ModelMessage(role="assistant", content=content, tool_calls=tool_calls or None)
 
 
-def tool_result_message(tool_call_id: str, result: ToolResult) -> ModelMessage:
+def tool_result_message(
+    tool_call_id: str,
+    result: ToolResult,
+    tool_name: Optional[str] = None,
+    wrap_untrusted: bool = False,
+) -> ModelMessage:
     """Create a normalized tool message from an executed ToolResult."""
+    content = wrap_tool_output(result.content, tool_name=tool_name or "tool", trust="untrusted") if wrap_untrusted else result.content
     return ModelMessage(
         role="tool",
-        content=result.content,
+        content=content,
         tool_call_id=tool_call_id,
     )
 

@@ -286,7 +286,7 @@ PROVIDER_DEFAULTS: Dict[str, ModelCapabilities] = {
     "anthropic": ModelCapabilities(tool_calling=True, streaming=True, supports_prompt_caching=True, supports_prompt_caching_explicit=True, source="provider_default"),
     "groq": ModelCapabilities(streaming=True, supports_prompt_caching=True, supports_prompt_caching_explicit=False, source="provider_default"),
     "gemini": ModelCapabilities(streaming=True, supports_prompt_caching=True, supports_prompt_caching_explicit=False, source="provider_default"),
-    "openrouter": ModelCapabilities(streaming=True, supports_prompt_caching_explicit=False, source="provider_default"),
+    "openrouter": ModelCapabilities(streaming=True, source="provider_default"),
     "ollama": ModelCapabilities(streaming=True, supports_prompt_caching=True, supports_prompt_caching_explicit=False, source="provider_default"),
 }
 

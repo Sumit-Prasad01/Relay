@@ -50,10 +50,12 @@ class ToolRegistry:
 
         # 1. Permission evaluation
         if self.permission_manager:
+            tainted = bool(getattr(context, "tainted", False))
             action, reason = self.permission_manager.evaluate_tool(
                 tool_name=name,
                 category=tool.category,
                 arguments=arguments,
+                tainted=tainted,
             )
             if action == PermissionAction.DENY:
                 return ToolResult(

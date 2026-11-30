@@ -132,8 +132,7 @@ class OpenAICompatibleProvider(BaseProvider):
             for t in sorted_tools
         ]
 
-    async def generate(self, request: ModelRequest) -> ModelResponse:
-        client = self._get_client()
+    def _build_chat_kwargs(self, request: ModelRequest, stream: bool = False) -> Dict[str, Any]:
         messages = self._convert_messages(request.messages)
         tools = self._convert_tools(request.tools)
 
@@ -142,12 +141,20 @@ class OpenAICompatibleProvider(BaseProvider):
             "messages": messages,
             "timeout": request.timeout or self.timeout,
         }
+        if stream:
+            kwargs["stream"] = True
+            kwargs["stream_options"] = {"include_usage": True}
         if tools:
             kwargs["tools"] = tools
         if request.temperature is not None:
             kwargs["temperature"] = request.temperature
         if request.max_output_tokens is not None:
             kwargs["max_tokens"] = request.max_output_tokens
+        return kwargs
+
+    async def generate(self, request: ModelRequest) -> ModelResponse:
+        client = self._get_client()
+        kwargs = self._build_chat_kwargs(request, stream=False)
 
         try:
             res = await client.chat.completions.create(**kwargs)
@@ -183,22 +190,7 @@ class OpenAICompatibleProvider(BaseProvider):
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelEvent]:
         client = self._get_client()
-        messages = self._convert_messages(request.messages)
-        tools = self._convert_tools(request.tools)
-
-        kwargs: Dict[str, Any] = {
-            "model": request.model,
-            "messages": messages,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-            "timeout": request.timeout or self.timeout,
-        }
-        if tools:
-            kwargs["tools"] = tools
-        if request.temperature is not None:
-            kwargs["temperature"] = request.temperature
-        if request.max_output_tokens is not None:
-            kwargs["max_tokens"] = request.max_output_tokens
+        kwargs = self._build_chat_kwargs(request, stream=True)
 
         try:
             stream = await client.chat.completions.create(**kwargs)

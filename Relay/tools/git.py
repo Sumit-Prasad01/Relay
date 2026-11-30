@@ -3,6 +3,7 @@
 import subprocess
 from pathlib import Path
 from typing import Any, Dict
+from Relay.security.permissions import resolve_workspace_path
 from Relay.tools.base import BaseTool, ToolResult
 from Relay.tools.output_limits import get_tool_limits, truncate_middle
 
@@ -54,15 +55,21 @@ class GitDiffTool(BaseTool):
         workspace_root = Path(getattr(context, "workspace_root", Path.cwd())).resolve()
         limits = get_tool_limits(context)
         cmd = ["diff"]
-        if arguments.get("path"):
-            cmd.append(arguments["path"])
+        raw_path = arguments.get("path")
+        safe_rel: str | None = None
+        if raw_path:
+            ok, resolved, err = resolve_workspace_path(workspace_root, str(raw_path))
+            if not ok or resolved is None:
+                return ToolResult(content=f"Blocked by policy: {err}", success=False, error="permission_denied")
+            safe_rel = resolved.relative_to(workspace_root).as_posix()
+            cmd.extend(["--", safe_rel])
         res = _git_run(cmd, workspace_root)
         if not res.success or not limits.enabled or len(res.content) <= limits.git_diff_max_chars:
             return res
 
         stat_cmd = ["diff", "--stat"]
-        if arguments.get("path"):
-            stat_cmd.append(arguments["path"])
+        if safe_rel:
+            stat_cmd.extend(["--", safe_rel])
         stat_res = _git_run(stat_cmd, workspace_root)
         stat_header = f"{stat_res.content}\n\n" if stat_res.success and stat_res.content else ""
         budget = max(500, limits.git_diff_max_chars - len(stat_header))

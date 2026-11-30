@@ -21,6 +21,7 @@ from Relay.context.builder import ContextBuilder
 from Relay.context.elision import ElisionState
 from Relay.context.tokenizer import TokenEstimator
 from Relay.providers.base import LLMProvider, ModelRequest, ToolCall, UsageInfo
+from Relay.security.injection import detect_prompt_injection, is_untrusted_source
 from Relay.security.snapshots import SnapshotManager
 from Relay.storage.event_store import EventStore
 from Relay.storage.session_store import SessionStore
@@ -39,6 +40,7 @@ class ToolExecutionContext:
     session_store: SessionStore
     snapshots: SnapshotManager
     tool_limits: Optional[ToolLimitsConfig] = None
+    tainted: bool = False
 
 
 class AgentLoop:
@@ -71,6 +73,7 @@ class AgentLoop:
         """Execute a full turn for user input, streaming events as progress occurs."""
         state.turn_count += 1
         state.reset_turn_spend()
+        state.clear_taint()
         turn_start_time = time.time()
         turn_tool_calls = 0
 
@@ -98,6 +101,7 @@ class AgentLoop:
             session_store=self.session_store,
             snapshots=SnapshotManager(state.workspace_root),
             tool_limits=self.config.tools.limits,
+            tainted=state.tainted,
         )
 
         # 2. Agent cycle
@@ -160,6 +164,7 @@ class AgentLoop:
                 tools=tool_schemas if tool_schemas else None,
                 temperature=0.2,
                 timeout=float(self.config.terminal.timeout_seconds),
+                provider_options={"session_id": state.session_id},
             )
             breakdown = TokenEstimator.estimate_request_breakdown(
                 req,
@@ -376,11 +381,16 @@ class AgentLoop:
                 break
 
             # Execute tool calls
+            sec_cfg = self.config.security
+            wrap_untrusted = sec_cfg.prompt_injection_hardening and sec_cfg.wrap_tool_outputs
+            taint_enabled = sec_cfg.prompt_injection_hardening and sec_cfg.taint_gating
+            tainted_in_iter = False
             executed_fresh_call = False
             for tc in unique_tool_calls:
                 turn_tool_calls += 1
                 call_id = tc.id or f"call_{turn_tool_calls}"
                 canonical_key = (tc.name, _canonical_args(tc.arguments))
+                tool_exec_context.tainted = state.tainted
 
                 # Guard against repeating unchanged read calls or already-rejected identical calls
                 if tc.name in read_only_tools and canonical_key in read_cache:
@@ -391,7 +401,12 @@ class AgentLoop:
                         f"Do not repeat this call; proceed to the next step using the earlier output:\n{read_cache[canonical_key]}"
                     )
                     cached_res = ToolResult(content=cached_msg, success=True)
-                    t_msg = tool_result_message(call_id, cached_res)
+                    t_msg = tool_result_message(
+                        call_id,
+                        cached_res,
+                        tool_name=tc.name,
+                        wrap_untrusted=wrap_untrusted,
+                    )
                     state.messages.append(t_msg)
                     stored_tool = serialize_for_storage(t_msg)
                     self.session_store.append_message(
@@ -559,7 +574,75 @@ class AgentLoop:
                     )
 
                 # Append tool result message to conversation
-                t_msg = tool_result_message(call_id, tool_result)
+                should_wrap = wrap_untrusted and tool_result.error != "user_instructed"
+                if taint_enabled and tool_result.error not in ("user_instructed", "user_denied", "permission_denied"):
+                    inj_match = detect_prompt_injection(full_output) or detect_prompt_injection(tool_result.content)
+                    untrusted_src = is_untrusted_source(
+                        tc.name,
+                        args,
+                        workspace_root=state.workspace_root,
+                    )
+                    if inj_match:
+                        reason = f"prompt injection heuristic ({inj_match})"
+                        state.set_taint(
+                            reason=reason,
+                            source=tc.name,
+                            ttl_iterations=sec_cfg.taint_ttl_iterations,
+                        )
+                        tainted_in_iter = True
+                        tool_exec_context.tainted = True
+                        self.event_store.record_event(
+                            event_type="taint_set",
+                            payload={
+                                "reason": reason,
+                                "source": tc.name,
+                                "match": inj_match,
+                                "call_id": call_id,
+                                "ttl_iterations": sec_cfg.taint_ttl_iterations,
+                            },
+                            session_id=state.session_id,
+                        )
+                        yield AgentEvent(
+                            event_type="security_warning",
+                            session_id=state.session_id,
+                            turn=state.turn_count,
+                            tool_call=tc,
+                            message=(
+                                f"Untrusted output from '{tc.name}' matched prompt-injection heuristic "
+                                f"({inj_match}); requiring approval for sensitive actions."
+                            ),
+                            metadata={
+                                "match": inj_match,
+                                "source": tc.name,
+                                "tainted": True,
+                            },
+                        )
+                    elif untrusted_src:
+                        reason = "untrusted external content source"
+                        state.set_taint(
+                            reason=reason,
+                            source=tc.name,
+                            ttl_iterations=sec_cfg.taint_ttl_iterations,
+                        )
+                        tainted_in_iter = True
+                        tool_exec_context.tainted = True
+                        self.event_store.record_event(
+                            event_type="taint_set",
+                            payload={
+                                "reason": reason,
+                                "source": tc.name,
+                                "call_id": call_id,
+                                "ttl_iterations": sec_cfg.taint_ttl_iterations,
+                            },
+                            session_id=state.session_id,
+                        )
+
+                t_msg = tool_result_message(
+                    call_id,
+                    tool_result,
+                    tool_name=tc.name,
+                    wrap_untrusted=should_wrap,
+                )
                 state.messages.append(t_msg)
                 stored_tool = serialize_for_storage(t_msg)
                 self.session_store.append_message(
@@ -583,4 +666,7 @@ class AgentLoop:
             else:
                 consecutive_all_duplicate_iters = 0
 
+            if not tainted_in_iter:
+                state.decay_taint()
+            tool_exec_context.tainted = state.tainted
             state.iteration_count += 1

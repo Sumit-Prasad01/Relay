@@ -145,3 +145,174 @@ async def test_tell_agent_explicitly_continues_chat_with_instruction(tmp_path):
     # Second LLM call receives the user's explicit guidance in tool output
     assert len(seen_messages) == 2
     assert any("Put it in math_utils.py instead" in m.content for m in seen_messages[1] if m.role == "tool")
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "../../etc/passwd",
+        "subdir/../../../secret.txt",
+        r"..\..\Windows\System32\drivers\etc\hosts",
+        "/etc/passwd",
+        r"\\server\share\secret.txt",
+        "//server/share/secret.txt",
+        r"\\?\UNC\server\share\secret.txt",
+        r"\\.\C:\Windows\System32\cmd.exe",
+        r"\\?\Volume{00000000-0000-0000-0000-000000000000}\secret.txt",
+        r"\\?\C:\Windows\System32\drivers\etc\hosts",
+        "C:relative.txt",
+        "notes.txt\x00.py",
+    ],
+)
+def test_path_hardening_blocks_escapes_and_special_paths(tmp_path, bad_path):
+    from Relay.security.permissions import resolve_workspace_path
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    mgr = PermissionManager(ws, mode="full-auto")
+
+    ok, _, reason = resolve_workspace_path(ws, bad_path)
+    assert ok is False, f"Expected path {bad_path!r} to be blocked"
+    assert reason
+
+    for tool_name, category, extra in [
+        ("read_file", "read", {}),
+        ("write_file", "write", {"content": "x"}),
+        ("edit_file", "write", {"old_str": "a", "new_str": "b"}),
+        ("apply_patch", "write", {"patch": "@@\n-a\n+b\n"}),
+        ("list_files", "read", {}),
+    ]:
+        act, _ = mgr.evaluate_tool(tool_name, category, {"path": bad_path, **extra})
+        assert act == PermissionAction.DENY
+
+
+def test_path_hardening_prefix_collision_and_case_tricks(tmp_path):
+    from Relay.security.permissions import resolve_workspace_path
+
+    ws = tmp_path / "Repo"
+    sibling = tmp_path / "Repo_Other"
+    ws.mkdir()
+    sibling.mkdir()
+    (sibling / "secret.txt").write_text("secret", encoding="utf-8")
+
+    # Sibling directory with matching string prefix must be rejected
+    ok, _, _ = resolve_workspace_path(ws, str(sibling / "secret.txt"))
+    assert ok is False
+
+    ok_rel, _, _ = resolve_workspace_path(ws, "../Repo_Other/secret.txt")
+    assert ok_rel is False
+
+    # Extended-length \\?\ path inside workspace is allowed on Windows, blocked outside
+    inside = ws / "inside.txt"
+    inside.write_text("ok", encoding="utf-8")
+    import os
+    if os.name == "nt":
+        ok_long_in, _, _ = resolve_workspace_path(ws, f"\\\\?\\{inside.resolve()}")
+        assert ok_long_in is True
+        ok_ads, _, _ = resolve_workspace_path(ws, "inside.txt:hidden_stream")
+        assert ok_ads is False
+        # Mixed-case drive/folder on Windows inside workspace stays allowed, escape blocked
+        swapped = str(ws).upper()
+        ok_case_in, _, _ = resolve_workspace_path(ws, f"{swapped}\\inside.txt")
+        assert ok_case_in is True
+        ok_case_out, _, _ = resolve_workspace_path(ws, f"{swapped}\\..\\Repo_Other\\secret.txt")
+        assert ok_case_out is False
+
+
+def test_symlink_escape_blocked_across_tools(tmp_path):
+    from Relay.tools.filesystem import ListFilesTool, ReadFileTool, WriteFileTool
+    from Relay.tools.git import GitDiffTool
+    from Relay.tools.patch import ApplyPatchTool, EditFileTool
+    from Relay.tools.search import SearchCodeTool
+
+    ws = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    ws.mkdir()
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("TOP_SECRET_TOKEN=12345\n", encoding="utf-8")
+
+    link_file = ws / "leak.txt"
+    link_dir = ws / "ext_dir"
+    try:
+        link_file.symlink_to(secret)
+        link_dir.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on this Windows host")
+
+    class Ctx:
+        def __init__(self, root):
+            self.workspace_root = root
+
+    ctx = Ctx(ws)
+    mgr = PermissionManager(ws, mode="full-auto")
+
+    # PermissionManager & file tools block symlink file and symlink dir
+    for target in ("leak.txt", "ext_dir/secret.txt"):
+        assert mgr.evaluate_tool("read_file", "read", {"path": target})[0] == PermissionAction.DENY
+        assert ReadFileTool().run({"path": target}, ctx).success is False
+        assert WriteFileTool().run({"path": target, "content": "x"}, ctx).success is False
+        assert EditFileTool().run({"path": target, "old_str": "TOP", "new_str": "NO"}, ctx).success is False
+        assert ApplyPatchTool().run({"path": target, "patch": "@@\n-TOP\n+NO\n"}, ctx).success is False
+
+    # list_files omits external symlinks
+    listed = ListFilesTool().run({"path": "."}, ctx)
+    assert "leak.txt" not in listed.content
+    assert "ext_dir" not in listed.content
+
+    # search_code does not leak content from symlinked external files
+    search_res = SearchCodeTool().run({"query": "TOP_SECRET_TOKEN"}, ctx)
+    assert "TOP_SECRET_TOKEN" not in search_res.content
+
+    # search_code unsafe file_glob blocked
+    assert mgr.evaluate_tool("search_code", "read", {"query": "x", "file_glob": "../*.py"})[0] == PermissionAction.DENY
+    assert SearchCodeTool().run({"query": "x", "file_glob": "/etc/*"}, ctx).success is False
+
+    # git_diff blocks traversal and option injection
+    assert GitDiffTool().run({"path": "../outside/secret.txt"}, ctx).success is False
+    GitDiffTool().run({"path": "--output=evil.txt"}, ctx)
+    assert not (ws / "evil.txt").exists()
+
+
+def test_simulated_symlink_escape_and_unsafe_globs_cross_platform(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from Relay.security.permissions import resolve_workspace_path
+    from Relay.tools.git import GitDiffTool
+    from Relay.tools.search import SearchCodeTool
+
+    ws = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    ws.mkdir()
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("TOP_SECRET", encoding="utf-8")
+    trap_link = ws / "trap_link.txt"
+    trap_link.write_text("placeholder", encoding="utf-8")
+
+    orig_resolve = Path.resolve
+
+    def fake_resolve(self, *args, **kwargs):
+        if self.name == "trap_link.txt":
+            return orig_resolve(secret)
+        return orig_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+    ok, _, reason = resolve_workspace_path(ws, "trap_link.txt")
+    assert ok is False
+    assert "escapes workspace root" in (reason or "").lower()
+
+    mgr = PermissionManager(ws, mode="full-auto")
+    assert mgr.evaluate_tool("read_file", "read", {"path": "trap_link.txt"})[0] == PermissionAction.DENY
+    assert mgr.evaluate_tool("search_code", "read", {"query": "x", "file_glob": "../*.py"})[0] == PermissionAction.DENY
+
+    class Ctx:
+        def __init__(self, root):
+            self.workspace_root = root
+
+    ctx = Ctx(ws)
+    assert SearchCodeTool().run({"query": "x", "file_glob": "/etc/*"}, ctx).success is False
+    assert GitDiffTool().run({"path": "../outside/secret.txt"}, ctx).success is False
+    GitDiffTool().run({"path": "--output=evil.txt"}, ctx)
+    assert not (ws / "evil.txt").exists()

@@ -78,13 +78,12 @@ class CodeSearchEngine:
                 path_data = payload.get("path", {}).get("text", "")
                 p_obj = Path(path_data)
                 full_p = p_obj if p_obj.is_absolute() else (self.workspace_root / p_obj)
+                resolved_p = full_p.resolve()
+                if not resolved_p.is_relative_to(self.workspace_root):
+                    continue
                 if self.ignore_rules.is_ignored(full_p):
                     continue
-                rel_path = (
-                    full_p.resolve().relative_to(self.workspace_root).as_posix()
-                    if full_p.resolve().is_relative_to(self.workspace_root)
-                    else path_data
-                )
+                rel_path = resolved_p.relative_to(self.workspace_root).as_posix()
                 line_no = payload.get("line_number", 0)
                 line_text = payload.get("lines", {}).get("text", "").strip("\r\n")
 
@@ -119,6 +118,11 @@ class CodeSearchEngine:
         for p in self.workspace_root.rglob("*"):
             if len(matches) >= max_results:
                 break
+            try:
+                if not p.resolve().is_relative_to(self.workspace_root):
+                    continue
+            except Exception:
+                continue
             if not p.is_file() or self.ignore_rules.is_ignored(p):
                 continue
             if file_glob and not p.match(file_glob):

@@ -161,6 +161,50 @@ def test_anthropic_explicit_cache_control_and_other_providers_clean():
     assert json.dumps(oai_tools[1]["function"]["parameters"]) == '{"a": 2, "z": 1}'
 
 
+def test_openrouter_explicit_cache_control_only_for_anthropic_routes_and_sticky_session():
+    from Relay.providers.openrouter_adapter import OpenRouterProvider
+
+    tools = [ToolDefinition(name="read_file", description="Read", parameters={"type": "object"})]
+    messages = [
+        ModelMessage(role="system", content="Static system"),
+        ModelMessage(role="user", content="First turn"),
+        ModelMessage(role="assistant", content="Working on it"),
+        ModelMessage(role="user", content="Follow up"),
+    ]
+
+    or_provider = OpenRouterProvider(api_key="sk-or-test", prompt_caching=True)
+
+    # 1. Anthropic route via OpenRouter gets explicit cache_control + sticky session_id
+    req_claude = ModelRequest(
+        model="anthropic/claude-sonnet-4-5",
+        messages=messages,
+        tools=tools,
+        provider_options={"session_id": "sess_abc"},
+    )
+    kw_claude = or_provider._build_chat_kwargs(req_claude, stream=True)
+    assert kw_claude["extra_body"] == {"session_id": "sess_abc"}
+    assert _count_cache_control(kw_claude) == 2
+    assert kw_claude["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+    assert kw_claude["messages"][-2]["content"][0]["cache_control"] == {"type": "ephemeral"}
+
+    # 2. Implicit-caching routes (OpenAI / Gemini) via OpenRouter stay clean without cache_control
+    for model_id in ("openai/gpt-4o", "google/gemini-2.5-pro"):
+        req_other = ModelRequest(
+            model=model_id,
+            messages=messages,
+            tools=tools,
+            provider_options={"session_id": "sess_abc"},
+        )
+        kw_other = or_provider._build_chat_kwargs(req_other, stream=True)
+        assert _count_cache_control(kw_other) == 0
+        assert kw_other["extra_body"] == {"session_id": "sess_abc"}
+
+    # 3. prompt_caching=False via config disables cache_control on OpenRouter too
+    or_off = create_provider("openrouter", config=ProviderConfig(prompt_caching=False), api_key="sk-or-test")
+    kw_off = or_off._build_chat_kwargs(req_claude, stream=False)
+    assert _count_cache_control(kw_off) == 0
+
+
 @pytest.mark.asyncio
 async def test_consecutive_zero_cache_ratio_logs_debug_warning(tmp_path: Path, caplog):
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")

@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from Relay.security.permissions import resolve_workspace_path
 from Relay.security.snapshots import SnapshotManager
 from Relay.tools.base import BaseTool, ToolResult
 
@@ -28,7 +29,9 @@ class EditFileTool(BaseTool):
 
     def run(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
         workspace_root = Path(getattr(context, "workspace_root", Path.cwd())).resolve()
-        file_path = (workspace_root / arguments["path"]).resolve()
+        ok, file_path, err = resolve_workspace_path(workspace_root, str(arguments["path"]))
+        if not ok or file_path is None:
+            return ToolResult(content=f"Blocked by policy: {err}", success=False, error="permission_denied")
 
         if not file_path.is_file():
             return ToolResult(content=f"Error: File '{arguments['path']}' does not exist.", success=False)
@@ -152,7 +155,9 @@ class ApplyPatchTool(BaseTool):
 
     def run(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
         workspace_root = Path(getattr(context, "workspace_root", Path.cwd())).resolve()
-        file_path = (workspace_root / arguments["path"]).resolve()
+        ok, file_path, err = resolve_workspace_path(workspace_root, str(arguments["path"]))
+        if not ok or file_path is None:
+            return ToolResult(content=f"Blocked by policy: {err}", success=False, error="permission_denied")
 
         if not file_path.is_file():
             return ToolResult(content=f"Error: File '{arguments['path']}' does not exist.", success=False)
