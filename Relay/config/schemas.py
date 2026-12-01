@@ -15,6 +15,9 @@ class AgentConfig(BaseModel):
     max_context_tokens: int = Field(default=128000, ge=1000)
     max_turn_spend_tokens: int = Field(default=1_500_000, ge=0)
     stream: bool = True
+    verify_before_finish: bool = True
+    no_progress_max_iterations: int = Field(default=5, ge=0, le=50)
+    wrap_up_before_limit_iterations: int = Field(default=2, ge=0, le=10)
 
 
 class ProviderConfig(BaseModel):

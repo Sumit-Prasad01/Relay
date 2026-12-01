@@ -26,6 +26,7 @@ class AgentState:
     turn_spend_tokens: int = 0
     changed_files: List[str] = field(default_factory=list)
     read_file_hashes: Dict[str, str] = field(default_factory=dict)
+    todos: List[Dict[str, str]] = field(default_factory=list)
     is_cancelled: bool = False
     is_finished: bool = False
     finish_reason: Optional[str] = None
@@ -99,6 +100,7 @@ class AgentState:
             "context_tokens": self.context_tokens,
             "turn_spend_tokens": self.turn_spend_tokens,
             "changed_files": list(self.changed_files),
+            "todos": [dict(t) for t in self.todos],
             "is_cancelled": self.is_cancelled,
             "is_finished": self.is_finished,
             "finish_reason": self.finish_reason,

@@ -23,6 +23,7 @@ from Relay.cli.display import (
     print_doctor_report,
     print_session_card,
     pulse_status,
+    render_todo_panel,
     render_tool_call,
     render_tool_denied,
     render_tool_error,
@@ -572,6 +573,7 @@ def interactive_session(
                     f"[{ACCENT}]/diff[/{ACCENT}]              Show working tree git diff\n"
                     f"[{ACCENT}]/status[/{ACCENT}]            Show active provider, model, permissions, and stats\n"
                     f"[{ACCENT}]/permissions [m][/{ACCENT}]   Inspect or switch mode (plan, ask, auto-edit, full-auto)\n"
+                    f"[{ACCENT}]/execute [file][/{ACCENT}]    Approve and execute a saved plan artifact\n"
                     f"[{ACCENT}]/sessions[/{ACCENT}]          List recent workspace sessions\n"
                     f"[{ACCENT}]/export [format][/{ACCENT}]   Export session transcript (markdown or json)\n"
                     f"[{ACCENT}]/clear[/{ACCENT}]             Clear the terminal screen\n"
@@ -679,10 +681,72 @@ def interactive_session(
                 continue
             elif cmd == "/permissions":
                 if len(parts) > 1 and parts[1] in ("plan", "ask", "auto-edit", "full-auto"):
-                    perm_manager.mode = parts[1]
-                    console.print(f"[{SUCCESS}]● Permission mode switched to '{parts[1]}'.[/{SUCCESS}]")
+                    old_mode = perm_manager.mode
+                    new_mode = parts[1]
+                    perm_manager.mode = new_mode
+                    app_ctx.session_store.record_approval(
+                        session_id=state.session_id,
+                        action=f"mode_switch:{old_mode}->{new_mode}",
+                        risk="mode",
+                        decision="allow",
+                        reason="User switched permission mode via /permissions",
+                    )
+                    app_ctx.event_store.record_event(
+                        event_type="mode_changed",
+                        payload={"from": old_mode, "to": new_mode, "via": "/permissions"},
+                        session_id=state.session_id,
+                    )
+                    console.print(f"[{SUCCESS}]● Permission mode switched to '{new_mode}'.[/{SUCCESS}]")
                 else:
                     console.print(f"Current mode: [bold {WARNING}]{perm_manager.mode}[/bold {WARNING}]. Use '/permissions [plan|ask|auto-edit|full-auto]' to change.")
+                continue
+            elif cmd == "/execute":
+                from Relay.security.permissions import resolve_workspace_path
+
+                raw_plan_arg = parts[1] if len(parts) > 1 else f".relay/plans/{state.session_id}.md"
+                ok, plan_path, path_err = resolve_workspace_path(app_ctx.workspace_root, raw_plan_arg)
+                if not ok or plan_path is None or not plan_path.is_file():
+                    console.print(f"[{ERROR}]Plan file not found or invalid: {path_err or raw_plan_arg}[/{ERROR}]")
+                    continue
+
+                if perm_manager.mode == "plan":
+                    try:
+                        ans = prompt_session.prompt(
+                            f"Approve switching from 'plan' to 'auto-edit' to execute '{raw_plan_arg}'? [y/N/ask]: "
+                        ).strip().lower()
+                    except (KeyboardInterrupt, EOFError):
+                        console.print(f"[{DIM}]Execution cancelled.[/{DIM}]")
+                        continue
+                    if ans in ("y", "yes", "auto-edit"):
+                        target_mode = "auto-edit"
+                    elif ans == "ask":
+                        target_mode = "ask"
+                    else:
+                        console.print(f"[{DIM}]Plan execution cancelled; staying in 'plan' mode.[/{DIM}]")
+                        continue
+
+                    app_ctx.session_store.record_approval(
+                        session_id=state.session_id,
+                        action=f"execute_plan:{raw_plan_arg}",
+                        risk="mode",
+                        decision="allow",
+                        reason=f"User approved switching mode from 'plan' to '{target_mode}'",
+                    )
+                    app_ctx.event_store.record_event(
+                        event_type="mode_changed",
+                        payload={"from": "plan", "to": target_mode, "via": "/execute", "plan": raw_plan_arg},
+                        session_id=state.session_id,
+                    )
+                    perm_manager.mode = target_mode
+                    console.print(f"[{SUCCESS}]● Approved mode switch to '{target_mode}'.[/{SUCCESS}]")
+
+                plan_text = plan_path.read_text(encoding="utf-8", errors="replace")
+                exec_prompt = f"Execute the approved implementation plan below:\n\n{plan_text}"
+                try:
+                    asyncio.run(_run_turn_stream(runtime, state, exec_prompt))
+                except KeyboardInterrupt:
+                    console.print(f"\n[{WARNING}]Turn cancelled by user.[/{WARNING}]")
+                    runtime.cancel(state)
                 continue
             elif cmd == "/sessions":
                 sessions_list(workspace=app_ctx.workspace_root)
@@ -705,6 +769,34 @@ def interactive_session(
         except KeyboardInterrupt:
             console.print(f"\n[{WARNING}]Turn cancelled by user.[/{WARNING}]")
             runtime.cancel(state)
+
+        # Resume affordance after hitting iteration/tool/loop limits
+        limit_reasons = {
+            "max_iterations",
+            "max_tool_calls",
+            "task_timeout",
+            "turn_token_budget",
+            "repetitive_tool_loop",
+            "no_progress_loop",
+        }
+        while state.is_finished and state.finish_reason in limit_reasons and sys.stdin and sys.stdin.isatty():
+            try:
+                cont = prompt_session.prompt(
+                    f"Stopped due to {state.finish_reason}. Continue with reset iteration counter? [y/N]: "
+                ).strip().lower()
+            except (KeyboardInterrupt, EOFError):
+                break
+            if cont not in ("y", "yes"):
+                break
+            state.iteration_count = 0
+            state.is_finished = False
+            state.finish_reason = None
+            try:
+                asyncio.run(_run_turn_stream(runtime, state, "Continue completing the task from where you left off."))
+            except KeyboardInterrupt:
+                console.print(f"\n[{WARNING}]Turn cancelled by user.[/{WARNING}]")
+                runtime.cancel(state)
+                break
 
 
 async def _run_turn_stream(runtime, state, prompt: str) -> None:
@@ -826,6 +918,25 @@ async def _run_turn_stream(runtime, state, prompt: str) -> None:
                     f"[{WARNING}]{escape(event.message or 'Suspicious untrusted tool output detected.')}[/{WARNING}]"
                 )
                 _start_spinner("Thinking...")
+            elif event.event_type == "todo_updated":
+                _stop_spinner()
+                _flush_markdown()
+                render_todo_panel(event.metadata.get("todos") or state.todos, target_console=console)
+                _start_spinner("Thinking...")
+            elif event.event_type == "nudge":
+                from rich.markup import escape
+                _stop_spinner()
+                _flush_markdown()
+                console.print(f"[{DIM}]↻ Verification check: {escape(event.message or '')}[/{DIM}]")
+                _start_spinner("Thinking...")
+            elif event.event_type == "plan_saved" and event.file_path:
+                from rich.markup import escape
+                _stop_spinner()
+                _flush_markdown()
+                console.print(
+                    f"[{SUCCESS}]◆ Plan saved:[/{SUCCESS}] [bold #f8fafc]{escape(event.file_path)}[/bold #f8fafc] "
+                    f"[{DIM}](run '/execute' or 'relay ask --from-plan {escape(event.file_path)}')[/{DIM}]"
+                )
             elif event.event_type == "error":
                 _stop_spinner()
                 _flush_markdown()
@@ -866,33 +977,72 @@ async def _run_turn_stream(runtime, state, prompt: str) -> None:
 
 
 def ask_command(
-    prompt: str = typer.Argument(..., help="Prompt or task instructions for Relay agent"),
+    prompt: Optional[str] = typer.Argument(None, help="Prompt or task instructions for Relay agent"),
     provider: Optional[str] = typer.Option(None, "--provider", "-p", help="Provider override"),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Model override"),
     workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="Workspace path"),
     permission_mode: Optional[str] = typer.Option(None, "--mode", help="Permission mode (plan, ask, auto-edit, full-auto)"),
+    from_plan: Optional[Path] = typer.Option(None, "--from-plan", help="Execute a previously saved plan markdown file"),
 ) -> None:
     """Execute a task autonomously using the agent runtime."""
     from Relay.agent.runtime import AgentRuntime
     from Relay.security.permissions import PermissionManager
+
+    plan_arg = from_plan if isinstance(from_plan, (str, Path)) else None
+    prompt_text = prompt if isinstance(prompt, str) else ""
 
     app_ctx = create_app_context(
         workspace_root=workspace,
         provider=provider,
         model=model,
     )
-    p_mode = permission_mode or app_ctx.config.permission_mode
+
+    if plan_arg is not None:
+        plan_path = Path(plan_arg)
+        if not plan_path.is_absolute():
+            plan_path = (app_ctx.workspace_root / plan_path).resolve()
+        if not plan_path.is_file():
+            console.print(f"[red]Error: Plan file not found: {plan_arg}[/red]")
+            raise typer.Exit(1)
+        plan_body = plan_path.read_text(encoding="utf-8", errors="replace")
+        effective_prompt = (
+            f"{prompt_text}\n\nExecute the approved plan below:\n\n{plan_body}".strip()
+            if prompt_text
+            else f"Execute the approved implementation plan below:\n\n{plan_body}"
+        )
+        p_mode = permission_mode or ("auto-edit" if app_ctx.config.permission_mode == "plan" else app_ctx.config.permission_mode)
+    else:
+        if not prompt_text.strip():
+            console.print("[red]Error: Provide a prompt or pass --from-plan <file>.[/red]")
+            raise typer.Exit(1)
+        effective_prompt = prompt_text
+        p_mode = permission_mode or app_ctx.config.permission_mode
+
     perm_manager = PermissionManager(mode=p_mode, workspace_root=app_ctx.workspace_root)
     runtime = AgentRuntime(app_context=app_ctx, permission_manager=perm_manager)
 
     state = runtime.create_session(
-        title=prompt[:50],
+        title=effective_prompt[:50],
         provider=provider or app_ctx.config.default_provider,
         model=model,
     )
 
+    if plan_arg is not None:
+        app_ctx.session_store.record_approval(
+            session_id=state.session_id,
+            action=f"execute_plan:{plan_arg}",
+            risk="mode",
+            decision="allow",
+            reason=f"Explicit --from-plan execution in '{p_mode}' mode",
+        )
+        app_ctx.event_store.record_event(
+            event_type="mode_changed",
+            payload={"from": "plan", "to": p_mode, "via": "--from-plan", "plan": str(plan_arg)},
+            session_id=state.session_id,
+        )
+
     try:
-        asyncio.run(_run_turn_stream(runtime, state, prompt))
+        asyncio.run(_run_turn_stream(runtime, state, effective_prompt))
     except KeyboardInterrupt:
         console.print("\n[yellow]Task cancelled by user (Ctrl+C).[/yellow]")
         runtime.cancel(state)
@@ -911,6 +1061,7 @@ def plan_command(
         model=model,
         workspace=workspace,
         permission_mode="plan",
+        from_plan=None,
     )
 
 

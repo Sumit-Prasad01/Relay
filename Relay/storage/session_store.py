@@ -187,6 +187,37 @@ class SessionStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def record_approval(
+        self,
+        session_id: str,
+        action: str,
+        risk: str,
+        decision: str,
+        reason: Optional[str] = None,
+        user_scope: Optional[str] = None,
+    ) -> str:
+        """Record an explicit user approval decision (including mode transitions) in SQLite."""
+        approval_id = str(uuid.uuid4())
+        now_utc = datetime.now(timezone.utc).isoformat()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO approvals (id, session_id, action, risk, decision, reason, user_scope, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (approval_id, session_id, action, risk, decision, reason, user_scope, now_utc),
+            )
+        return approval_id
+
+    def get_approvals(self, session_id: str) -> List[Dict[str, Any]]:
+        """List recorded approval decisions for a session."""
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM approvals WHERE session_id = ? ORDER BY created_at ASC",
+                (session_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def delete_session(self, session_id: str) -> bool:
         """Delete session and cascade delete all associated messages, calls, and events."""
         with self.db.transaction() as conn:

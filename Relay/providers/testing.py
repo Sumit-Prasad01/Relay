@@ -292,6 +292,8 @@ class RecordingProvider(BaseProvider):
 class ReplayProvider(BaseProvider):
     """Replays recorded JSONL cassettes deterministically by sequence number."""
 
+    is_replay: bool = True
+
     def __init__(
         self,
         cassette_path: Path,

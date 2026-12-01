@@ -491,6 +491,39 @@ def render_tool_denied(
         out.print(f"[{WARNING}]⊘ {escape(tool_name)} cancelled by user[/{WARNING}]")
 
 
+def render_todo_panel(
+    todos: List[Dict[str, str]],
+    target_console: Optional[Console] = None,
+) -> None:
+    """Render a compact live checklist panel for todo_write updates."""
+    out = target_console or console
+    if not todos:
+        out.print(f"[{DIM}]Checklist cleared.[/{DIM}]")
+        return
+
+    lines: List[str] = []
+    for item in todos:
+        status = item.get("status", "pending")
+        content = escape(item.get("content", ""))
+        if status == "completed":
+            lines.append(f"[{SUCCESS}]✔[/{SUCCESS}] [{DIM}]{content}[/{DIM}]")
+        elif status == "in_progress":
+            lines.append(f"[bold {ACCENT}]▶[/bold {ACCENT}] [bold #f8fafc]{content}[/bold #f8fafc]")
+        else:
+            lines.append(f"[{DIM}]○[/{DIM}] [#f8fafc]{content}[/#f8fafc]")
+
+    out.print(
+        Panel(
+            "\n".join(lines),
+            title=Text(" Plan Checklist ", style=f"bold {ACCENT}"),
+            box=box.ROUNDED,
+            border_style=BORDER,
+            padding=(0, 1),
+            expand=False,
+        )
+    )
+
+
 def render_tool_result(
     tool_name: str,
     result: ToolResult,
@@ -655,6 +688,12 @@ def render_tool_call(
             render_tool_error(name, "Invalid ask_user arguments: 'question' must be a non-empty string.", target_console=out)
             return False
         out.print(f"\n[bold {ACCENT}]⚙ ASK USER[/bold {ACCENT}] [#f8fafc]{escape(q)}[/#f8fafc]")
+        return True
+
+    if name == "todo_write":
+        todos = arguments.get("todos")
+        count = len(todos) if isinstance(todos, list) else 0
+        out.print(f"\n[bold {ACCENT}]⚙ TODO WRITE[/bold {ACCENT}] [{DIM}]({count} item(s))[/{DIM}]")
         return True
 
     render_generic_tool_call(name, arguments, target_console=out)

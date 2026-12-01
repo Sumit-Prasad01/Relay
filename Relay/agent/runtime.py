@@ -102,6 +102,12 @@ class AgentRuntime:
 
         raw_messages = self.app_context.session_store.get_messages(session_id)
         messages = [deserialize_from_storage(m) for m in raw_messages]
+        todos: list[dict[str, str]] = []
+        for ev in self.app_context.event_store.list_events_for_session(session_id):
+            if ev.get("event_type") == "todo_updated":
+                payload = ev.get("payload") or {}
+                if isinstance(payload.get("todos"), list):
+                    todos = [dict(t) for t in payload["todos"]]
 
         state = AgentState(
             session_id=session_id,
@@ -110,6 +116,7 @@ class AgentRuntime:
             model_name=session_data["model"],
             messages=messages,
             turn_count=len([m for m in messages if m.role == "user"]),
+            todos=todos,
         )
         return state
 

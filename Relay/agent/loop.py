@@ -19,12 +19,14 @@ from Relay.agent.stop_conditions import StopConditionEvaluator
 from Relay.config.schemas import RootConfig, ToolLimitsConfig
 from Relay.context.builder import ContextBuilder
 from Relay.context.elision import ElisionState
+from Relay.context.project import ProjectDiscovery
 from Relay.context.tokenizer import TokenEstimator
 from Relay.providers.base import LLMProvider, ModelRequest, ToolCall, UsageInfo
 from Relay.security.injection import detect_prompt_injection, is_untrusted_source
 from Relay.security.snapshots import SnapshotManager
 from Relay.storage.event_store import EventStore
 from Relay.storage.session_store import SessionStore
+from Relay.tools.output_limits import looks_like_test_command
 from Relay.tools.registry import ToolRegistry
 from Relay.utils.logging import get_logger
 
@@ -46,6 +48,7 @@ class ToolExecutionContext:
     read_before_edit_guard: str = "off"
     post_edit_syntax_check: bool = True
     permission_mode: str = "ask"
+    todos: Optional[List[Dict[str, str]]] = None
 
 
 class AgentLoop:
@@ -117,6 +120,7 @@ class AgentLoop:
             read_before_edit_guard=self.config.tools.read_before_edit_guard,
             post_edit_syntax_check=self.config.tools.post_edit_syntax_check,
             permission_mode=perm_mode,
+            todos=state.todos,
         )
 
         # 2. Agent cycle
@@ -136,10 +140,41 @@ class AgentLoop:
         mutating_tools = {"write_file", "edit_file", "multi_edit", "apply_patch", "run_command", "git_commit", "git_branch", "run_tests"}
         read_cache: Dict[Tuple[str, str], str] = {}
         failed_calls: set[Tuple[str, str]] = set()
+        seen_unique_calls: set[Tuple[str, str]] = set()
         elision_state = ElisionState()
         consecutive_all_duplicate_iters = 0
+        consecutive_no_progress_iters = 0
         consecutive_zero_cache_iters = 0
         turn_iter = 0
+        turn_changed_files: List[str] = []
+        tests_run_since_last_edit = False
+        nudged_this_turn = False
+        wrap_up_nudged = False
+        is_replay = bool(getattr(self.provider, "is_replay", False))
+
+        def _build_stop_summary(reason: str, reason_msg: str) -> Dict[str, object]:
+            open_todos = [t for t in state.todos if t.get("status") != "completed"]
+            changed_str = ", ".join(state.changed_files) if state.changed_files else "none"
+            todo_str = (
+                "; ".join(f"[{t.get('status')}] {t.get('content')}" for t in open_todos[:5])
+                if open_todos
+                else "none"
+            )
+            text = (
+                f"{reason_msg} | iterations={state.iteration_count}, tool_calls={turn_tool_calls}, "
+                f"files_changed=[{changed_str}], open_todos=[{todo_str}]. "
+                f"Resume via `relay --resume {state.session_id}`."
+            )
+            return {
+                "reason": reason,
+                "iterations": state.iteration_count,
+                "tool_calls": turn_tool_calls,
+                "changed_files": list(state.changed_files),
+                "open_todos": open_todos,
+                "resume_command": f"relay --resume {state.session_id}",
+                "summary_text": text,
+            }
+
         while True:
             elapsed = time.time() - turn_start_time
             stop_check = StopConditionEvaluator.evaluate(
@@ -152,12 +187,13 @@ class AgentLoop:
                 reason, reason_msg = stop_check
                 state.is_finished = True
                 state.finish_reason = reason
+                stop_summary = _build_stop_summary(reason, reason_msg)
                 yield AgentEvent(
                     event_type="stop_condition_met",
                     session_id=state.session_id,
                     turn=state.turn_count,
-                    message=reason_msg,
-                    metadata={"reason": reason},
+                    message=str(stop_summary["summary_text"]),
+                    metadata={"reason": reason, "summary": stop_summary},
                 )
                 break
 
@@ -387,8 +423,85 @@ class AgentLoop:
                 raw_payload=stored_ast["raw_payload"],
             )
 
-            # If no tool calls were requested, turn is complete
+            # If no tool calls were requested, run verify-before-finish or complete turn
             if not unique_tool_calls:
+                active_perm_mode = (
+                    self.tool_registry.permission_manager.mode
+                    if self.tool_registry.permission_manager is not None
+                    else perm_mode
+                )
+                if (
+                    not nudged_this_turn
+                    and not is_replay
+                    and self.config.agent.verify_before_finish
+                    and active_perm_mode in ("auto-edit", "full-auto")
+                    and (state.iteration_count + 1) < self.config.agent.max_iterations
+                ):
+                    nudge_parts: List[str] = []
+                    if turn_changed_files and not tests_run_since_last_edit:
+                        disc = ProjectDiscovery(state.workspace_root).discover()
+                        if disc.test_commands:
+                            nudge_parts.append(
+                                "You modified files in this turn but have not run tests since the last modification. "
+                                "Run the project tests or explain why not."
+                            )
+                    if any(t.get("status") in ("pending", "in_progress") for t in state.todos):
+                        nudge_parts.append(
+                            "You still have pending or in-progress todo items. "
+                            "Complete them, update todo_write, or explain why they remain incomplete."
+                        )
+                    if nudge_parts:
+                        nudged_this_turn = True
+                        nudge_text = " ".join(nudge_parts)
+                        n_msg = user_message(f"[Verification Check] {nudge_text}")
+                        state.messages.append(n_msg)
+                        stored_n = serialize_for_storage(n_msg)
+                        self.session_store.append_message(
+                            session_id=state.session_id,
+                            role=stored_n["role"],
+                            content=stored_n["content"],
+                            raw_payload=stored_n["raw_payload"],
+                        )
+                        self.event_store.record_event(
+                            event_type="nudge",
+                            payload={"reason": "verify_before_finish", "message": nudge_text},
+                            session_id=state.session_id,
+                        )
+                        yield AgentEvent(
+                            event_type="nudge",
+                            session_id=state.session_id,
+                            turn=state.turn_count,
+                            message=nudge_text,
+                            metadata={"reason": "verify_before_finish"},
+                        )
+                        state.iteration_count += 1
+                        continue
+
+                if active_perm_mode == "plan" and full_content.strip():
+                    plans_dir = state.workspace_root / ".relay" / "plans"
+                    plans_dir.mkdir(parents=True, exist_ok=True)
+                    plan_file = plans_dir / f"{state.session_id}.md"
+                    plan_doc = (
+                        f"# Relay Execution Plan\n\n"
+                        f"- Session: `{state.session_id}`\n"
+                        f"- Workspace: `{state.workspace_root}`\n\n"
+                        f"{full_content.strip()}\n"
+                    )
+                    plan_file.write_text(plan_doc, encoding="utf-8")
+                    rel_plan = f".relay/plans/{state.session_id}.md"
+                    self.event_store.record_event(
+                        event_type="plan_saved",
+                        payload={"path": rel_plan},
+                        session_id=state.session_id,
+                    )
+                    yield AgentEvent(
+                        event_type="plan_saved",
+                        session_id=state.session_id,
+                        turn=state.turn_count,
+                        file_path=rel_plan,
+                        message=f"Saved plan artifact to {rel_plan}",
+                    )
+
                 yield AgentEvent(
                     event_type="turn_completed",
                     session_id=state.session_id,
@@ -403,6 +516,8 @@ class AgentLoop:
             taint_enabled = sec_cfg.prompt_injection_hardening and sec_cfg.taint_gating
             tainted_in_iter = False
             executed_fresh_call = False
+            had_file_change_in_iter = False
+            had_new_unique_call_in_iter = False
             for tc in unique_tool_calls:
                 turn_tool_calls += 1
                 call_id = tc.id or f"call_{turn_tool_calls}"
@@ -454,6 +569,9 @@ class AgentLoop:
                     continue
 
                 executed_fresh_call = True
+                if canonical_key not in seen_unique_calls:
+                    seen_unique_calls.add(canonical_key)
+                    had_new_unique_call_in_iter = True
                 yield AgentEvent(
                     event_type="tool_call_requested",
                     session_id=state.session_id,
@@ -559,11 +677,28 @@ class AgentLoop:
                     if tc.name not in read_only_tools and tool_result.error != "user_instructed":
                         failed_calls.add(canonical_key)
 
-                # Check if tool resulted in file modification
+                # Check if tool resulted in file modification or todo/test progress
+                if tc.name == "todo_write" and tool_result.success:
+                    self.event_store.record_event(
+                        event_type="todo_updated",
+                        payload={"todos": [dict(t) for t in state.todos]},
+                        session_id=state.session_id,
+                    )
+                    yield AgentEvent(
+                        event_type="todo_updated",
+                        session_id=state.session_id,
+                        turn=state.turn_count,
+                        metadata={"todos": [dict(t) for t in state.todos]},
+                    )
+
                 if tc.name in ("write_file", "edit_file", "multi_edit", "apply_patch") and tool_result.success:
+                    had_file_change_in_iter = True
+                    tests_run_since_last_edit = False
                     file_path = args.get("path", "")
                     if file_path:
                         state.add_changed_file(file_path)
+                        if file_path not in turn_changed_files:
+                            turn_changed_files.append(file_path)
                         yield AgentEvent(
                             event_type="file_changed",
                             session_id=state.session_id,
@@ -571,6 +706,12 @@ class AgentLoop:
                             file_path=file_path,
                             message=f"Modified file: {file_path}",
                         )
+
+                if (
+                    (tc.name == "run_tests" or (tc.name == "run_command" and looks_like_test_command(str(args.get("command", "")))))
+                    and tool_result.error not in ("permission_denied", "user_denied", "user_instructed", "invalid_arguments")
+                ):
+                    tests_run_since_last_edit = True
 
                 if tool_result.success:
                     yield AgentEvent(
@@ -672,18 +813,81 @@ class AgentLoop:
             if not executed_fresh_call:
                 consecutive_all_duplicate_iters += 1
                 if consecutive_all_duplicate_iters >= 2:
+                    state.is_finished = True
+                    state.finish_reason = "repetitive_tool_loop"
+                    stop_summary = _build_stop_summary(
+                        "repetitive_tool_loop",
+                        "Stopped repetitive tool-call loop with no new actions.",
+                    )
                     yield AgentEvent(
                         event_type="stop_condition_met",
                         session_id=state.session_id,
                         turn=state.turn_count,
-                        message="Stopped repetitive tool-call loop with no new actions.",
-                        metadata={"reason": "repetitive_tool_loop"},
+                        message=str(stop_summary["summary_text"]),
+                        metadata={"reason": "repetitive_tool_loop", "summary": stop_summary},
                     )
                     break
             else:
                 consecutive_all_duplicate_iters = 0
 
+            if had_file_change_in_iter or had_new_unique_call_in_iter:
+                consecutive_no_progress_iters = 0
+            else:
+                consecutive_no_progress_iters += 1
+                no_prog_limit = self.config.agent.no_progress_max_iterations
+                if no_prog_limit > 0 and consecutive_no_progress_iters >= no_prog_limit:
+                    state.is_finished = True
+                    state.finish_reason = "no_progress_loop"
+                    stop_summary = _build_stop_summary(
+                        "no_progress_loop",
+                        f"Stopped after {consecutive_no_progress_iters} consecutive iterations with no file changes or new tool calls.",
+                    )
+                    yield AgentEvent(
+                        event_type="stop_condition_met",
+                        session_id=state.session_id,
+                        turn=state.turn_count,
+                        message=str(stop_summary["summary_text"]),
+                        metadata={"reason": "no_progress_loop", "summary": stop_summary},
+                    )
+                    break
+
             if not tainted_in_iter:
                 state.decay_taint()
             tool_exec_context.tainted = state.tainted
             state.iteration_count += 1
+
+            remaining_iters = self.config.agent.max_iterations - state.iteration_count
+            wrap_thresh = self.config.agent.wrap_up_before_limit_iterations
+            if (
+                wrap_thresh > 0
+                and not wrap_up_nudged
+                and not is_replay
+                and self.config.agent.max_iterations >= 4
+                and 0 < remaining_iters <= wrap_thresh
+            ):
+                wrap_up_nudged = True
+                wrap_msg = (
+                    f"Approaching iteration limit ({remaining_iters} iteration(s) remaining). "
+                    "Wrap up and summarize what was done, changed files, and any remaining work."
+                )
+                w_msg = user_message(f"[Limit Approaching] {wrap_msg}")
+                state.messages.append(w_msg)
+                stored_w = serialize_for_storage(w_msg)
+                self.session_store.append_message(
+                    session_id=state.session_id,
+                    role=stored_w["role"],
+                    content=stored_w["content"],
+                    raw_payload=stored_w["raw_payload"],
+                )
+                self.event_store.record_event(
+                    event_type="nudge",
+                    payload={"reason": "limit_approaching", "message": wrap_msg},
+                    session_id=state.session_id,
+                )
+                yield AgentEvent(
+                    event_type="nudge",
+                    session_id=state.session_id,
+                    turn=state.turn_count,
+                    message=wrap_msg,
+                    metadata={"reason": "limit_approaching"},
+                )

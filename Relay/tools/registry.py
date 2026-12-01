@@ -220,6 +220,7 @@ def create_default_registry(
     from Relay.tools.search import SearchCodeTool
     from Relay.tools.terminal import RunCommandTool
     from Relay.tools.tests import RunTestsTool
+    from Relay.tools.todo import TodoWriteTool
 
     registry = ToolRegistry(permission_manager=permission_manager)
     for tool_cls in [
@@ -242,6 +243,7 @@ def create_default_registry(
         GetDiagnosticsTool,
         GetEnvironmentTool,
         AskUserTool,
+        TodoWriteTool,
     ]:
         registry.register(tool_cls())
 

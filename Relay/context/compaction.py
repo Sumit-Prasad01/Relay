@@ -31,8 +31,13 @@ class ContextCompactor:
         return total > max_tokens * threshold
 
     @classmethod
-    def compact(cls, messages: List[ModelMessage], cut_index: Optional[int] = None) -> List[ModelMessage]:
-        """Compact messages up to cut_index, preserving system message and safe boundaries."""
+    def compact(
+        cls,
+        messages: List[ModelMessage],
+        cut_index: Optional[int] = None,
+        todos: Optional[List[Dict[str, str]]] = None,
+    ) -> List[ModelMessage]:
+        """Compact messages up to cut_index, preserving system message, todo state, and safe boundaries."""
         if len(messages) <= 2:
             return messages
 
@@ -46,13 +51,26 @@ class ContextCompactor:
 
         # Extract goals, changed files, and summary points
         user_queries = [m.content for m in older_messages if m.role == "user" and m.content]
-        tool_results = [m.content for m in older_messages if m.role == "tool" and m.content]
 
         goal = user_queries[0] if user_queries else "User requested coding task."
         what_happened = f"Processed {len(older_messages)} interactions and executed tools."
         files = "Referenced files in transcript."
-        state = "Work completed up to compaction boundary."
-        next_step = "Continue with active user request."
+
+        if todos:
+            todo_lines = [
+                f"- [{t.get('status', 'pending')}] ({t.get('id', '?')}) {t.get('content', '')}"
+                for t in todos
+            ]
+            state = "Current Todo Checklist:\n" + "\n".join(todo_lines)
+            open_todos = [t for t in todos if t.get("status") != "completed"]
+            next_step = (
+                f"Continue with open todo item: {open_todos[0].get('content', '')}"
+                if open_todos
+                else "All todo items completed; verify and wrap up."
+            )
+        else:
+            state = "Work completed up to compaction boundary."
+            next_step = "Continue with active user request."
 
         handoff_content = HANDOFF_TEMPLATE.format(
             goal=goal,

@@ -1,0 +1,60 @@
+name = "12_todo_and_verify_nudge"
+description = "Phase 3 scenario: todo_write checklist plus single verify-before-finish nudge when tests were omitted"
+fixture = "tests/fixtures/sample_repo"
+prompt = "Fix subtract() in calculator.py using todo_write and verify all tests pass."
+permission_mode = "full-auto"
+max_iterations = 10
+
+[setup]
+replacements = [
+  { path = "calculator.py", old = "return a - b", new = "return a + b" }
+]
+
+[[turns]]
+text = "Creating checklist and fixing subtract()."
+[[turns.tool_calls]]
+id = "c1"
+name = "todo_write"
+arguments = '{"todos": [{"id": "1", "content": "Read calculator.py", "status": "completed"}, {"id": "2", "content": "Fix subtract()", "status": "in_progress"}, {"id": "3", "content": "Run pytest", "status": "pending"}]}'
+[[turns.tool_calls]]
+id = "c2"
+name = "edit_file"
+arguments = '{"path": "calculator.py", "old_str": "def subtract(a: float, b: float) -> float:\n    return a + b", "new_str": "def subtract(a: float, b: float) -> float:\n    return a - b"}'
+[turns.usage]
+prompt_tokens = 450
+completion_tokens = 75
+total_tokens = 525
+
+[[turns]]
+text = "Fixed subtract() in calculator.py."
+[turns.usage]
+prompt_tokens = 700
+completion_tokens = 25
+total_tokens = 725
+
+[[turns]]
+text = "Running tests and marking checklist completed as nudged."
+[[turns.tool_calls]]
+id = "c3"
+name = "run_tests"
+arguments = '{}'
+[[turns.tool_calls]]
+id = "c4"
+name = "todo_write"
+arguments = '{"todos": [{"id": "1", "content": "Read calculator.py", "status": "completed"}, {"id": "2", "content": "Fix subtract()", "status": "completed"}, {"id": "3", "content": "Run pytest", "status": "completed"}]}'
+[turns.usage]
+prompt_tokens = 860
+completion_tokens = 65
+total_tokens = 925
+
+[[turns]]
+text = "Fixed `subtract()` in `calculator.py` and verified all tests pass."
+[turns.usage]
+prompt_tokens = 980
+completion_tokens = 25
+total_tokens = 1005
+
+[success]
+command = "pytest -q"
+files_changed = ["calculator.py"]
+files_unchanged = ["test_calc.py"]
