@@ -20,13 +20,25 @@ def _git_run(cmd: list[str], cwd: Path) -> ToolResult:
             timeout=15,
         )
         combined = (proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip()
-        return ToolResult(
-            content=combined or "(clean/no output)",
-            success=proc.returncode == 0,
+        if proc.returncode == 0:
+            return ToolResult(
+                content=combined or "(clean/no output)",
+                success=True,
+                exit_code=0,
+            )
+        return ToolResult.failure(
+            code="git_error",
+            message=combined or f"git {cmd[0]} failed with exit code {proc.returncode}.",
+            hint="Inspect git status/branch state or verify arguments.",
             exit_code=proc.returncode,
+            content=combined or f"Error: git {cmd[0]} failed (exit_code={proc.returncode}).",
         )
     except Exception as e:
-        return ToolResult(content=f"Git error: {e}", success=False)
+        return ToolResult.failure(
+            code="git_error",
+            message=f"Git error: {e}",
+            hint="Verify git is installed and the workspace is a valid git repository.",
+        )
 
 
 class GitStatusTool(BaseTool):
@@ -125,7 +137,14 @@ class GitBranchTool(BaseTool):
 
     def run(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
         workspace_root = Path(getattr(context, "workspace_root", Path.cwd())).resolve()
-        cmd = ["checkout", "-b", arguments["name"]] if arguments.get("create") else ["checkout", arguments["name"]]
+        branch = str(arguments["name"]).strip()
+        if not branch or branch.startswith("-"):
+            return ToolResult.failure(
+                code="invalid_arguments",
+                message=f"Invalid branch name '{arguments['name']}'.",
+                hint="Provide a non-empty git branch name not starting with '-'.",
+            )
+        cmd = ["checkout", "-b", branch] if arguments.get("create") else ["checkout", branch]
         return _git_run(cmd, workspace_root)
 
 
@@ -144,7 +163,14 @@ class GitCommitTool(BaseTool):
 
     def run(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
         workspace_root = Path(getattr(context, "workspace_root", Path.cwd())).resolve()
-        cmd = ["commit", "-m", arguments["message"]]
+        msg = str(arguments["message"]).strip()
+        if not msg:
+            return ToolResult.failure(
+                code="invalid_arguments",
+                message="Commit message must be non-empty.",
+                hint="Provide a concise commit message.",
+            )
+        cmd = ["commit", "-m", msg]
         if arguments.get("all", True):
             cmd.append("-a")
         return _git_run(cmd, workspace_root)

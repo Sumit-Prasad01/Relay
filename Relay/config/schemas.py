@@ -62,6 +62,9 @@ class ToolLimitsConfig(BaseModel):
 
 class ToolsConfig(BaseModel):
     limits: ToolLimitsConfig = Field(default_factory=ToolLimitsConfig)
+    read_before_edit_guard: Literal["off", "auto", "soft", "strict"] = "auto"
+    post_edit_syntax_check: bool = True
+    strict_argument_validation: bool = True
 
 
 class ElisionConfig(BaseModel):

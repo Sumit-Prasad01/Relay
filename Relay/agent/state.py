@@ -25,6 +25,7 @@ class AgentState:
     context_tokens: int = 0
     turn_spend_tokens: int = 0
     changed_files: List[str] = field(default_factory=list)
+    read_file_hashes: Dict[str, str] = field(default_factory=dict)
     is_cancelled: bool = False
     is_finished: bool = False
     finish_reason: Optional[str] = None

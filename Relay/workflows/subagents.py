@@ -124,7 +124,7 @@ def create_analyst_subagent(provider: LLMProvider, registry: ToolRegistry, permi
         name="repository_analyst",
         role="Repository Analyst",
         system_prompt="You are a read-only repository analysis specialist. Inspect code, locate relevant symbols, and report concise findings.",
-        allowed_tools=["list_files", "read_file", "search_code", "diagnose_project", "get_environment"],
+        allowed_tools=["list_files", "find_files", "read_file", "search_code", "diagnose_project", "get_environment"],
         provider=provider,
         base_registry=registry,
         permission_manager=permissions,

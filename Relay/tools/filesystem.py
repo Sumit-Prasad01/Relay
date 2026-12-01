@@ -1,52 +1,78 @@
-"""Filesystem inspection and modification tools (Section 8.2)."""
+"""Filesystem inspection, glob search, and file write tools (Section 8.2 & Harness Phase 2)."""
 
+from __future__ import annotations
+
+import fnmatch
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any
+
 from Relay.context.ignore import IgnoreRules
-from Relay.security.permissions import resolve_workspace_path
+from Relay.security.permissions import is_safe_file_glob, resolve_workspace_path
 from Relay.security.snapshots import SnapshotManager
 from Relay.tools.base import BaseTool, ToolResult
 from Relay.tools.output_limits import cap_line_width, get_tool_limits
+from Relay.tools.patch import (
+    check_python_syntax,
+    normalize_newlines,
+    record_file_hash,
+    suggest_near_miss_files,
+)
+
+
+def _is_external_symlink(path: Path, workspace_root: Path) -> bool:
+    if not path.is_symlink():
+        return False
+    try:
+        return not path.resolve().is_relative_to(workspace_root)
+    except OSError:
+        return True
 
 
 class ListFilesTool(BaseTool):
     name = "list_files"
-    description = "List files and directories in the workspace."
+    description = "List files and directories inside a workspace directory."
     category = "read"
     parameters = {
         "type": "object",
         "properties": {
             "path": {"type": "string", "description": "Relative directory path (default: root)"},
-            "max_results": {"type": "integer", "description": "Maximum number of entries to return", "default": 200},
+            "max_results": {"type": "integer", "description": "Maximum entries to return", "default": 200},
         },
     }
 
-    def run(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
+    def run(self, arguments: dict[str, Any], context: Any) -> ToolResult:
         workspace_root = Path(getattr(context, "workspace_root", Path.cwd())).resolve()
         ignore_rules = IgnoreRules(workspace_root)
         limits = get_tool_limits(context)
         rel = arguments.get("path", "") or "."
         ok, target_dir, err = resolve_workspace_path(workspace_root, str(rel))
         if not ok or target_dir is None:
-            return ToolResult(content=f"Blocked by policy: {err}", success=False, error="permission_denied")
+            return ToolResult.failure(
+                code="permission_denied",
+                message=err or f"Directory '{rel}' is outside workspace boundaries.",
+                hint="Pass a relative path inside the workspace, e.g. '.'.",
+                content=f"Blocked by policy: {err}",
+            )
+
         requested_max = arguments.get("max_results")
         if limits.enabled:
             cap = limits.list_files_max_entries
-            max_results = min(int(requested_max), cap) if requested_max is not None else cap
+            max_results = min(max(1, int(requested_max)), cap) if requested_max is not None else cap
         else:
-            max_results = int(requested_max) if requested_max is not None else 200
+            max_results = max(1, int(requested_max)) if requested_max is not None else 200
 
         if not target_dir.is_dir():
-            return ToolResult(content=f"Error: Directory '{rel}' not found.", success=False)
+            near_msg, near_hint = suggest_near_miss_files(target_dir, workspace_root)
+            return ToolResult.failure(
+                code="not_found",
+                message=f"Directory '{rel}' not found.{near_msg}",
+                hint=near_hint,
+            )
 
-        all_items: List[str] = []
+        all_items: list[str] = []
         for p in sorted(target_dir.iterdir()):
-            if p.is_symlink():
-                try:
-                    if not p.resolve().is_relative_to(workspace_root):
-                        continue
-                except Exception:
-                    continue
+            if _is_external_symlink(p, workspace_root):
+                continue
             if ignore_rules.is_ignored(p):
                 continue
             all_items.append(f"{p.name}/" if p.is_dir() else p.name)
@@ -68,9 +94,103 @@ class ListFilesTool(BaseTool):
         return ToolResult(content="\n".join(all_items), success=True)
 
 
+class FindFilesTool(BaseTool):
+    name = "find_files"
+    description = "Find workspace files matching a glob pattern (e.g. '*.py' or '**/test_*.py')."
+    category = "read"
+    parameters = {
+        "type": "object",
+        "properties": {
+            "pattern": {"type": "string", "description": "Glob pattern to match relative file paths"},
+            "path": {"type": "string", "description": "Optional subdirectory to search under (default: '.')", "default": "."},
+            "max_results": {"type": "integer", "description": "Maximum matching files to return", "default": 200},
+        },
+        "required": ["pattern"],
+    }
+
+    def run(self, arguments: dict[str, Any], context: Any) -> ToolResult:
+        workspace_root = Path(getattr(context, "workspace_root", Path.cwd())).resolve()
+        ignore_rules = IgnoreRules(workspace_root)
+        limits = get_tool_limits(context)
+
+        pattern = str(arguments["pattern"]).strip()
+        if not pattern or not is_safe_file_glob(pattern):
+            return ToolResult.failure(
+                code="permission_denied",
+                message=f"Unsafe or empty glob pattern '{pattern}'.",
+                hint="Use a relative glob like '*.py' or 'src/**/*.ts' without '..' or leading '/'.",
+                content=f"Blocked by policy: unsafe file pattern '{pattern}'.",
+            )
+
+        rel = arguments.get("path") or "."
+        ok, base_dir, err = resolve_workspace_path(workspace_root, str(rel))
+        if not ok or base_dir is None:
+            return ToolResult.failure(
+                code="permission_denied",
+                message=err or f"Path '{rel}' is outside workspace boundaries.",
+                hint="Pass a relative directory inside the workspace, e.g. '.'.",
+                content=f"Blocked by policy: {err}",
+            )
+
+        if not base_dir.is_dir():
+            near_msg, near_hint = suggest_near_miss_files(base_dir, workspace_root)
+            return ToolResult.failure(
+                code="not_found",
+                message=f"Directory '{rel}' not found.{near_msg}",
+                hint=near_hint,
+            )
+
+        requested_max = arguments.get("max_results")
+        if limits.enabled:
+            cap = limits.list_files_max_entries
+            max_results = min(max(1, int(requested_max)), cap) if requested_max is not None else cap
+        else:
+            max_results = max(1, int(requested_max)) if requested_max is not None else 200
+
+        norm_pat = pattern.replace("\\", "/")
+        has_slash = "/" in norm_pat
+        matches: list[str] = []
+
+        for p in sorted(base_dir.rglob("*")):
+            if _is_external_symlink(p, workspace_root) or not p.is_file():
+                continue
+            try:
+                resolved = p.resolve()
+                if not resolved.is_relative_to(workspace_root):
+                    continue
+            except OSError:
+                continue
+            if ignore_rules.is_ignored(p):
+                continue
+
+            rel_to_base = p.relative_to(base_dir).as_posix()
+            target = rel_to_base if has_slash else p.name
+            if fnmatch.fnmatch(target, norm_pat) or fnmatch.fnmatch(rel_to_base, norm_pat):
+                matches.append(p.relative_to(workspace_root).as_posix())
+
+        if not matches:
+            return ToolResult(content=f"No files matched pattern '{pattern}'.", success=True)
+
+        if len(matches) > max_results:
+            omitted = len(matches) - max_results
+            shown = matches[:max_results]
+            shown.append(f"... [{omitted:,} more matches omitted. Narrow pattern or path] ...")
+            return ToolResult(
+                content="\n".join(shown),
+                success=True,
+                raw_content="\n".join(matches),
+                metadata={"truncated": True, "omitted_entries": omitted},
+            )
+
+        return ToolResult(content="\n".join(matches), success=True)
+
+
 class ReadFileTool(BaseTool):
     name = "read_file"
-    description = "Read the contents of a text file with line numbers."
+    description = (
+        "Read file contents with line numbers (pass offset/limit for large files). "
+        "Do not include the 'N | ' line prefix when calling edit_file or apply_patch."
+    )
     category = "read"
     parameters = {
         "type": "object",
@@ -82,24 +202,37 @@ class ReadFileTool(BaseTool):
         "required": ["path"],
     }
 
-    def run(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
+    def run(self, arguments: dict[str, Any], context: Any) -> ToolResult:
         workspace_root = Path(getattr(context, "workspace_root", Path.cwd())).resolve()
-        ok, file_path, err = resolve_workspace_path(workspace_root, str(arguments["path"]))
+        path_label = str(arguments["path"])
+        ok, file_path, err = resolve_workspace_path(workspace_root, path_label)
         if not ok or file_path is None:
-            return ToolResult(content=f"Blocked by policy: {err}", success=False, error="permission_denied")
+            return ToolResult.failure(
+                code="permission_denied",
+                message=err or f"Path '{path_label}' is outside workspace boundaries.",
+                hint="Pass a relative path inside the workspace, or call list_files on '.' first.",
+                content=f"Blocked by policy: {err}",
+            )
         limits = get_tool_limits(context)
 
         if not file_path.is_file():
-            return ToolResult(content=f"Error: File '{arguments['path']}' does not exist.", success=False)
+            near_msg, near_hint = suggest_near_miss_files(file_path, workspace_root)
+            return ToolResult.failure(
+                code="not_found",
+                message=f"File '{path_label}' does not exist.{near_msg}",
+                hint=near_hint,
+            )
 
         try:
             raw = file_path.read_bytes()
             if b"\x00" in raw[:1024]:
-                return ToolResult(
-                    content=f"Error: '{arguments['path']}' is a binary file ({len(raw):,} bytes).",
-                    success=False,
+                return ToolResult.failure(
+                    code="binary_file",
+                    message=f"'{path_label}' is a binary file ({len(raw):,} bytes).",
+                    hint="Inspect text/source files instead of binary artifacts.",
                 )
 
+            record_file_hash(context, file_path, raw)
             lines = raw.decode("utf-8", errors="replace").splitlines()
             total_lines = len(lines)
             explicit_range = (
@@ -112,7 +245,7 @@ class ReadFileTool(BaseTool):
                     full_numbered = "\n".join(f"{i + 1:>5} | {l}" for i, l in enumerate(lines))
                     return ToolResult(
                         content=(
-                            f"File '{arguments['path']}' appears minified or has oversized lines "
+                            f"File '{path_label}' appears minified or has oversized lines "
                             f"({total_lines:,} lines, max line {max_line_len:,} chars). "
                             "Pass explicit offset and limit to inspect a range."
                         ),
@@ -129,9 +262,12 @@ class ReadFileTool(BaseTool):
             else:
                 limit = max(1, total_lines)
 
-            selected = lines[offset: offset + limit]
+            selected = lines[offset : offset + limit]
             if not selected:
-                return ToolResult(content="(empty file)" if total_lines == 0 else f"(no lines in range; file has {total_lines} lines)", success=True)
+                return ToolResult(
+                    content="(empty file)" if total_lines == 0 else f"(no lines in range; file has {total_lines} lines)",
+                    success=True,
+                )
 
             raw_numbered_selected = [f"{offset + idx + 1:>5} | {line}" for idx, line in enumerate(selected)]
             if limits.enabled:
@@ -166,12 +302,16 @@ class ReadFileTool(BaseTool):
 
             return ToolResult(content=content_out, success=True)
         except Exception as e:
-            return ToolResult(content=f"Error reading '{arguments['path']}': {e}", success=False)
+            return ToolResult.failure(
+                code="read_error",
+                message=f"Error reading '{path_label}': {e}",
+                hint="Verify file permissions and encoding.",
+            )
 
 
 class WriteFileTool(BaseTool):
     name = "write_file"
-    description = "Create or overwrite a file with full contents."
+    description = "Create a new file or overwrite an entire file. Prefer edit_file or multi_edit for targeted edits."
     category = "write"
     parameters = {
         "type": "object",
@@ -182,11 +322,17 @@ class WriteFileTool(BaseTool):
         "required": ["path", "content"],
     }
 
-    def run(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
+    def run(self, arguments: dict[str, Any], context: Any) -> ToolResult:
         workspace_root = Path(getattr(context, "workspace_root", Path.cwd())).resolve()
-        ok, file_path, err = resolve_workspace_path(workspace_root, str(arguments["path"]))
+        path_label = str(arguments["path"])
+        ok, file_path, err = resolve_workspace_path(workspace_root, path_label)
         if not ok or file_path is None:
-            return ToolResult(content=f"Blocked by policy: {err}", success=False, error="permission_denied")
+            return ToolResult.failure(
+                code="permission_denied",
+                message=err or f"Path '{path_label}' is outside workspace boundaries.",
+                hint="Use a relative path inside the workspace.",
+                content=f"Blocked by policy: {err}",
+            )
         content = arguments["content"]
 
         # Capture pre-change snapshot
@@ -194,5 +340,14 @@ class WriteFileTool(BaseTool):
         snapshots.capture_snapshot(file_path)
 
         file_path.parent.mkdir(parents=True, exist_ok=True)
-        file_path.write_text(content, encoding="utf-8")
-        return ToolResult(content=f"Successfully wrote {len(content)} characters to {arguments['path']}.")
+        raw_bytes = content.encode("utf-8")
+        file_path.write_bytes(raw_bytes)
+        record_file_hash(context, file_path, raw_bytes)
+
+        syntax_warn = check_python_syntax(file_path, normalize_newlines(content), context)
+        msg = f"Successfully wrote {len(content)} characters to {path_label}."
+        meta: dict[str, Any] = {}
+        if syntax_warn:
+            msg += f"\n{syntax_warn}"
+            meta["syntax_warning"] = syntax_warn
+        return ToolResult(content=msg, success=True, metadata=meta)

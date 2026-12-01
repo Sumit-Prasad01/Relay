@@ -1,0 +1,47 @@
+name = "11_near_miss_tab_edit"
+description = "Phase 2 scenario: near-miss space indentation fails with tab-vs-space diagnostic, then model recovers"
+fixture = "tests/fixtures/sample_repo"
+prompt = "Fix add() in calculator.py which uses tab indentation."
+permission_mode = "full-auto"
+max_iterations = 8
+
+[setup.write_files]
+"calculator.py" = "def add(a: float, b: float) -> float:\n\treturn a - b\n\ndef subtract(a: float, b: float) -> float:\n\treturn a - b\n\ndef multiply(a: float, b: float) -> float:\n\treturn a * b\n\ndef divide(a: float, b: float) -> float:\n\tif b == 0:\n\t\traise ValueError('Cannot divide by zero')\n\treturn a / b\n"
+
+[[turns]]
+text = "Attempting to fix add() in calculator.py."
+[[turns.tool_calls]]
+id = "c1"
+name = "edit_file"
+arguments = '{"path": "calculator.py", "old_str": "def add(a: float, b: float) -> float:\n    return a - b", "new_str": "def add(a: float, b: float) -> float:\n    return a + b"}'
+[turns.usage]
+prompt_tokens = 400
+completion_tokens = 45
+total_tokens = 445
+
+[[turns]]
+text = "The file uses tab indentation instead of spaces; applying the exact tab edit and running tests."
+[[turns.tool_calls]]
+id = "c2"
+name = "edit_file"
+arguments = '{"path": "calculator.py", "old_str": "def add(a: float, b: float) -> float:\n\treturn a - b", "new_str": "def add(a: float, b: float) -> float:\n\treturn a + b"}'
+[[turns.tool_calls]]
+id = "c3"
+name = "run_tests"
+arguments = '{}'
+[turns.usage]
+prompt_tokens = 680
+completion_tokens = 55
+total_tokens = 735
+
+[[turns]]
+text = "Fixed add() preserving tab indentation and verified tests pass."
+[turns.usage]
+prompt_tokens = 840
+completion_tokens = 25
+total_tokens = 865
+
+[success]
+command = "pytest -q"
+files_changed = ["calculator.py"]
+files_unchanged = ["test_calc.py"]

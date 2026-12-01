@@ -74,3 +74,52 @@ def test_sandbox_prioritizes_workspace_venv(tmp_path):
     assert env["PATH"].startswith(str(ws_scripts))
     if is_windows() and mock_popen.call_args.args[0][0].lower().endswith("bash.exe"):
         assert mock_popen.call_args.args[0][-1] == ".venv/Scripts/python.exe visualize_users.py"
+
+
+def test_command_failure_actionable_hints_diagnostics_and_ask_user(tmp_path):
+    from unittest.mock import patch
+
+    from Relay.security.sandbox import ExecutionResult
+    from Relay.tools.ask_user import AskUserTool
+    from Relay.tools.diagnostics import GetDiagnosticsTool
+
+    class Ctx:
+        def __init__(self, ws, headless=True, cb=None):
+            self.workspace_root = ws
+            self.headless = headless
+            self.ask_user_callback = cb
+
+    (tmp_path / ".venv").mkdir()
+    ctx = Ctx(tmp_path)
+    runner = RunCommandTool()
+
+    fake_mod_err = ExecutionResult(
+        stdout="",
+        stderr="ModuleNotFoundError: No module named 'missing_pkg'",
+        exit_code=1,
+        duration_ms=42,
+    )
+    with patch("Relay.security.sandbox.SandboxRunner.run", return_value=fake_mod_err):
+        res = runner.run({"command": "pytest"}, ctx)
+    assert res.success is False
+    assert res.error == "nonzero_exit"
+    assert res.tool_error is not None
+    assert "local venv" in res.content
+    assert "exited with code 1" in res.content.lower()
+
+    # get_diagnostics reports Python syntax errors cleanly
+    (tmp_path / "broken.py").write_text("def oops(:\n    pass\n", encoding="utf-8")
+    diag_res = GetDiagnosticsTool().run({"path": "broken.py"}, ctx)
+    assert diag_res.success is True
+    assert "SyntaxError" in diag_res.content
+
+    # ask_user headless fallback vs interactive callback
+    ask = AskUserTool()
+    res_headless = ask.run({"question": "Which port?"}, ctx)
+    assert res_headless.success is True
+    assert "not available in non-interactive mode" in res_headless.content
+
+    ctx_interactive = Ctx(tmp_path, headless=False, cb=lambda q, opts: "8080")
+    res_cb = ask.run({"question": "Which port?", "options": ["8000", "8080"]}, ctx_interactive)
+    assert res_cb.success is True
+    assert res_cb.content == "8080"

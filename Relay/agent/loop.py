@@ -41,6 +41,11 @@ class ToolExecutionContext:
     snapshots: SnapshotManager
     tool_limits: Optional[ToolLimitsConfig] = None
     tainted: bool = False
+    strict_argument_validation: bool = True
+    read_file_hashes: Optional[Dict[str, str]] = None
+    read_before_edit_guard: str = "off"
+    post_edit_syntax_check: bool = True
+    permission_mode: str = "ask"
 
 
 class AgentLoop:
@@ -95,6 +100,11 @@ class AgentLoop:
             message=f"Turn {state.turn_count} started",
         )
 
+        perm_mode = (
+            self.tool_registry.permission_manager.mode
+            if self.tool_registry.permission_manager is not None
+            else self.config.permission_mode
+        )
         tool_exec_context = ToolExecutionContext(
             workspace_root=state.workspace_root,
             session_id=state.session_id,
@@ -102,21 +112,28 @@ class AgentLoop:
             snapshots=SnapshotManager(state.workspace_root),
             tool_limits=self.config.tools.limits,
             tainted=state.tainted,
+            strict_argument_validation=self.config.tools.strict_argument_validation,
+            read_file_hashes=state.read_file_hashes,
+            read_before_edit_guard=self.config.tools.read_before_edit_guard,
+            post_edit_syntax_check=self.config.tools.post_edit_syntax_check,
+            permission_mode=perm_mode,
         )
 
         # 2. Agent cycle
         tool_validation_retries = 0
         read_only_tools = {
             "list_files",
+            "find_files",
             "read_file",
             "search_code",
             "git_status",
             "git_diff",
             "git_log",
             "diagnose_project",
+            "get_diagnostics",
             "get_environment",
         }
-        mutating_tools = {"write_file", "edit_file", "apply_patch", "run_command", "git_commit", "git_branch", "run_tests"}
+        mutating_tools = {"write_file", "edit_file", "multi_edit", "apply_patch", "run_command", "git_commit", "git_branch", "run_tests"}
         read_cache: Dict[Tuple[str, str], str] = {}
         failed_calls: set[Tuple[str, str]] = set()
         elision_state = ElisionState()
@@ -543,7 +560,7 @@ class AgentLoop:
                         failed_calls.add(canonical_key)
 
                 # Check if tool resulted in file modification
-                if tc.name in ("write_file", "edit_file", "apply_patch") and tool_result.success:
+                if tc.name in ("write_file", "edit_file", "multi_edit", "apply_patch") and tool_result.success:
                     file_path = args.get("path", "")
                     if file_path:
                         state.add_changed_file(file_path)

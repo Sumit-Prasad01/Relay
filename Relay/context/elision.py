@@ -250,7 +250,7 @@ def build_model_view_with_stats(
             _, tc = pair
             args = tc.parsed_arguments()
             path_val = args.get("path")
-            if tc.name in ("write_file", "edit_file", "apply_patch") and isinstance(path_val, str) and path_val.strip():
+            if tc.name in ("write_file", "edit_file", "multi_edit", "apply_patch") and isinstance(path_val, str) and path_val.strip():
                 norm = _normalize_path(path_val)
                 latest_mod_idx[norm] = max(latest_mod_idx.get(norm, -1), tool_idx)
             elif tc.name == "read_file" and isinstance(path_val, str) and path_val.strip():

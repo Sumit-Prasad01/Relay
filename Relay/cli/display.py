@@ -502,7 +502,7 @@ def render_tool_result(
     raw_content = (result.content or "").strip()
 
     # Compact headline for write/patch/git operations
-    if tool_name in ("write_file", "apply_patch", "git_commit", "git_branch"):
+    if tool_name in ("write_file", "multi_edit", "apply_patch", "git_commit", "git_branch"):
         headline = raw_content.splitlines()[0] if raw_content else f"{tool_name} completed"
         out.print(f"[{SUCCESS}]✔ {escape(headline)}[/{SUCCESS}][{DIM}]{escape(duration)}[/{DIM}]")
         return
@@ -624,6 +624,37 @@ def render_tool_call(
     if name == "list_files":
         rel = arguments.get("path") or "."
         out.print(f"\n[bold {ACCENT}]⚙ LIST FILES[/bold {ACCENT}] [#f8fafc]{escape(str(rel))}[/#f8fafc]")
+        return True
+
+    if name == "find_files":
+        pat = arguments.get("pattern")
+        if not isinstance(pat, str) or not pat.strip():
+            render_tool_error(name, "Invalid find_files arguments: 'pattern' must be a non-empty string.", target_console=out)
+            return False
+        rel = arguments.get("path") or "."
+        out.print(f"\n[bold {ACCENT}]⚙ FIND FILES[/bold {ACCENT}] [#f8fafc]{escape(pat)}[/#f8fafc] [{DIM}]in {escape(str(rel))}[/{DIM}]")
+        return True
+
+    if name == "multi_edit":
+        path = arguments.get("path")
+        edits = arguments.get("edits")
+        if not isinstance(path, str) or not isinstance(edits, list):
+            render_tool_error(name, "Invalid multi_edit arguments: 'path' must be a string and 'edits' a list.", target_console=out)
+            return False
+        out.print(f"\n[bold {ACCENT}]⚙ MULTI EDIT[/bold {ACCENT}] [#f8fafc]{escape(path)}[/#f8fafc] [{DIM}]({len(edits)} edits)[/{DIM}]")
+        return True
+
+    if name == "get_diagnostics":
+        rel = arguments.get("path") or "."
+        out.print(f"\n[bold {ACCENT}]⚙ DIAGNOSTICS[/bold {ACCENT}] [#f8fafc]{escape(str(rel))}[/#f8fafc]")
+        return True
+
+    if name == "ask_user":
+        q = arguments.get("question")
+        if not isinstance(q, str) or not q.strip():
+            render_tool_error(name, "Invalid ask_user arguments: 'question' must be a non-empty string.", target_console=out)
+            return False
+        out.print(f"\n[bold {ACCENT}]⚙ ASK USER[/bold {ACCENT}] [#f8fafc]{escape(q)}[/#f8fafc]")
         return True
 
     render_generic_tool_call(name, arguments, target_console=out)

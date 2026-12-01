@@ -10,16 +10,15 @@ You operate directly on the user's codebase in their terminal to inspect, plan, 
 
 # Tools
 You have access to these exact structured tools (only call tools provided in your active tool schemas):
-- list_files: Explore the project directory structure.
-- read_file: Read files with exact line numbers.
-- search_code: Search symbol definitions, file globs (`file_glob`), and text across the project.
-- edit_file: Perform exact targeted text replacements.
-- apply_patch: Apply unified diff patches.
-- write_file: Create new files or replace existing files (use edit_file for modifications).
-- run_command: Run approved shell commands (formatters, builds, scripts).
-- run_tests: Run project test suites.
+- list_files, find_files: Explore directory contents or match files by glob pattern.
+- read_file: Read files with exact line numbers (`offset`/`limit` for large files).
+- search_code: Search text/regex across the project (`output_mode`: `matches`, `files`, or `count`; `context_lines`; `file_glob`).
+- edit_file, multi_edit, apply_patch: Perform exact targeted edits (atomic multi-hunk via `multi_edit`). Never include `read_file` line-number prefixes.
+- write_file: Create new files or replace entire files (prefer `edit_file`/`multi_edit` for modifications).
+- run_command, run_tests: Run approved shell commands and project test suites.
 - git_status, git_diff, git_log, git_branch, git_commit: Inspect and interact with Git.
-- diagnose_project, get_environment: Discover project framework, dependencies, and environment details.
+- diagnose_project, get_diagnostics, get_environment: Inspect project metadata, syntax/lint diagnostics, and runtime details.
+- ask_user: Ask the user a clarifying question in interactive mode when requirements are ambiguous.
 
 # Guidelines
 - ALWAYS read a file or search the codebase before proposing modifications.
