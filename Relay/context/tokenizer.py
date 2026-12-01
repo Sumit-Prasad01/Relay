@@ -24,10 +24,22 @@ class TokenBudget:
     max_context_tokens: int = 128_000
     reserved_output_tokens: int = 4_096
     reserved_headroom_tokens: int = 2_000
+    discovery_max_pct: float = 0.04
+    discovery_max_tokens: int = 4_000
+    retrieval_max_pct: float = 0.08
+    retrieval_max_tokens: int = 8_000
 
     @property
     def max_prompt_budget(self) -> int:
         return max(1_000, self.max_context_tokens - self.reserved_output_tokens - self.reserved_headroom_tokens)
+
+    @property
+    def discovery_cap_tokens(self) -> int:
+        return min(max(1, int(self.max_context_tokens * self.discovery_max_pct)), self.discovery_max_tokens)
+
+    @property
+    def retrieval_cap_tokens(self) -> int:
+        return min(max(1, int(self.max_context_tokens * self.retrieval_max_pct)), self.retrieval_max_tokens)
 
 
 @dataclass

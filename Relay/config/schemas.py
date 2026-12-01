@@ -79,6 +79,19 @@ class ElisionConfig(BaseModel):
 
 class ContextConfig(BaseModel):
     elision: ElisionConfig = Field(default_factory=ElisionConfig)
+    auto_retrieval: Literal["first_iteration", "off", "every_iteration"] = "first_iteration"
+    discovery_max_pct: float = Field(default=0.04, gt=0.0, le=0.5)
+    discovery_max_tokens: int = Field(default=4000, ge=100)
+    retrieval_max_pct: float = Field(default=0.08, gt=0.0, le=0.5)
+    retrieval_max_tokens: int = Field(default=8000, ge=100)
+    retrieval_min_score: float = Field(default=2.5, ge=0.0)
+    retrieval_max_snippet_lines: int = Field(default=40, ge=5)
+
+    def effective_discovery_cap(self, max_context_tokens: int) -> int:
+        return min(max(1, int(max_context_tokens * self.discovery_max_pct)), self.discovery_max_tokens)
+
+    def effective_retrieval_cap(self, max_context_tokens: int) -> int:
+        return min(max(1, int(max_context_tokens * self.retrieval_max_pct)), self.retrieval_max_tokens)
 
 
 class SecurityConfig(BaseModel):

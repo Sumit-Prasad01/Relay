@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -26,6 +27,7 @@ _STUB_PREFIXES = (
     "[superseded by later identical read]",
     "[denied:",
 )
+_RETRIEVED_BLOCK_RE = re.compile(r"<retrieved-context>.*?</retrieved-context>", re.DOTALL)
 
 
 def _normalize_path(path_str: str) -> str:
@@ -284,9 +286,17 @@ def build_model_view_with_stats(
             tc.arguments = json.dumps(args, sort_keys=True)
             elided_count += 1
 
-    # Rules 2, 3, 4, 6 on tool results inside body[:cutoff]
+    # Rules 2, 3, 4, 6 on tool results and stale retrieved-context blocks inside body[:cutoff]
     for idx in range(cutoff):
         msg = body[idx]
+        if msg.role == "user" and "<retrieved-context>" in msg.content:
+            def _stub_ret(match: re.Match[str]) -> str:
+                return f"[retrieved-context -> {len(match.group(0)):,} chars elided. Use search_code/read_file if needed.]"
+            updated_user = _RETRIEVED_BLOCK_RE.sub(_stub_ret, msg.content)
+            if updated_user != msg.content:
+                msg.content = updated_user
+                elided_count += 1
+            continue
         if msg.role != "tool":
             continue
 

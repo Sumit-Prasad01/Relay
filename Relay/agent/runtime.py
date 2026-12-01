@@ -40,11 +40,18 @@ class AgentRuntime:
         self.tool_registry = create_default_registry(permission_manager=self.permission_manager)
 
         # 3. Context builder
-        budget = TokenBudget(max_context_tokens=self.config.agent.max_context_tokens)
+        budget = TokenBudget(
+            max_context_tokens=self.config.agent.max_context_tokens,
+            discovery_max_pct=self.config.context.discovery_max_pct,
+            discovery_max_tokens=self.config.context.discovery_max_tokens,
+            retrieval_max_pct=self.config.context.retrieval_max_pct,
+            retrieval_max_tokens=self.config.context.retrieval_max_tokens,
+        )
         self.context_builder = ContextBuilder(
             workspace_root=self.workspace_root,
             budget=budget,
             elision_config=self.config.context.elision,
+            context_config=self.config.context,
         )
 
         # 4. Snapshots

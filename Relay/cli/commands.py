@@ -61,6 +61,7 @@ def init_command(
     if not agents_md.is_file():
         agents_md.write_text(
             "# Project Instructions\n\n"
+            "<!-- Keep this file concise: AGENTS.md is injected into every iteration (capped at 4% / 4,000 tokens). -->\n\n"
             "This file contains instructions for AI coding assistants working in this repository.\n\n"
             "## Architecture\n\n"
             "## Development Workflow\n",

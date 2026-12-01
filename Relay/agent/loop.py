@@ -199,8 +199,18 @@ class AgentLoop:
 
             # Build stable system prompt (positions 1-3) + trailing volatile context (position 5)
             system_prompt = self.context_builder.build_system_prompt(self.base_system_prompt)
+            auto_ret = self.config.context.auto_retrieval
+            retrieved_block: Optional[str] = None
+            if (auto_ret == "every_iteration" or (auto_ret == "first_iteration" and turn_iter == 0)) and hasattr(
+                self.context_builder, "build_retrieved_context"
+            ):
+                retrieved_block = self.context_builder.build_retrieved_context(
+                    user_input,
+                    recent_files=state.changed_files,
+                )
             volatile_context = self.context_builder.build_volatile_context(
                 changed_files=state.changed_files,
+                extra_blocks=[retrieved_block] if retrieved_block else None,
             )
             fitted_messages = self.context_builder.fit_messages(
                 system_prompt,

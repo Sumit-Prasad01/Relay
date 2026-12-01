@@ -378,10 +378,10 @@ flowchart TD
 
 ### 7.1 Dynamic Token Budgeting
 
-For any model, Relay dynamically calculates token allocations:
+For any model, Relay dynamically calculates token allocations using explicit **caps** (minimum of percentage and absolute token limit):
 - **System Instructions & Tool Definitions**: Fixed baseline (~2,500 tokens).
-- **Project Discovery & `AGENTS.md`**: Up to 10% of total window.
-- **Retrieved Code Snippets**: Up to 30% of total window (ranked by relevance score).
+- **Project Discovery & `AGENTS.md`**: Capped at `min(4% of window, 4,000 tokens)` (configurable via `[context] discovery_max_pct` / `discovery_max_tokens`); oversized `AGENTS.md` files are truncated cleanly with a note.
+- **Retrieved Code Snippets**: Capped at `min(8% of window, 8,000 tokens)` (configurable via `[context] retrieval_max_pct` / `retrieval_max_tokens`), quality-gated by minimum relevance score (`retrieval_min_score`), range-deduplicated, AST-summarized for large matches, and injected only on the **first iteration** of each user prompt (`auto_retrieval = "first_iteration"`).
 - **Conversation Transcript**: Dynamically managed; triggers compaction at **85%** capacity.
 - **Completion Output Reserve**: Preserves 15% of the model's max output limit for generation.
 

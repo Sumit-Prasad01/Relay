@@ -1,13 +1,16 @@
-"""Unified context builder with token budgeting and precedence ordering (Section 10.3)."""
+"""Unified context builder with capped discovery/retrieval budgets and precedence ordering (Section 10.3 & Token Plan Phase 5)."""
+
+from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
-from Relay.config.schemas import ElisionConfig
+from Relay.config.schemas import ContextConfig, ElisionConfig
 from Relay.context.elision import ElisionState, build_model_view_with_stats
 from Relay.context.instructions import InstructionLoader
 from Relay.context.project import ProjectDiscovery
+from Relay.context.ranking import RelevanceRanker
 from Relay.context.tokenizer import TokenBudget, TokenEstimator
 from Relay.providers.base import ModelMessage
 
@@ -20,28 +23,31 @@ class ContextBuilder:
         workspace_root: Path,
         budget: Optional[TokenBudget] = None,
         elision_config: Optional[ElisionConfig] = None,
+        context_config: Optional[ContextConfig] = None,
     ):
         self.workspace_root = workspace_root.resolve()
-        self.budget = budget or TokenBudget()
-        self.elision_config = elision_config or ElisionConfig()
+        self.context_config = context_config or ContextConfig(elision=elision_config or ElisionConfig())
+        self.elision_config = elision_config or self.context_config.elision
+        self.budget = budget or TokenBudget(
+            discovery_max_pct=self.context_config.discovery_max_pct,
+            discovery_max_tokens=self.context_config.discovery_max_tokens,
+            retrieval_max_pct=self.context_config.retrieval_max_pct,
+            retrieval_max_tokens=self.context_config.retrieval_max_tokens,
+        )
         self.last_elided_count: int = 0
         self.discovery = ProjectDiscovery(self.workspace_root)
         self.instruction_loader = InstructionLoader(self.workspace_root)
+        self.ranker = RelevanceRanker(self.workspace_root)
 
     def build_system_prompt(self, base_system_prompt: str) -> str:
-        """Compose stable system prompt with project instructions and static environment details.
+        """Compose stable system prompt with capped project instructions and static environment details.
 
         Volatile per-turn data (timestamps, dirty files, modified files) is excluded here so
         positions 1-3 of every ModelRequest stay byte-identical for prompt prefix caching.
         """
         parts = [base_system_prompt.strip()]
 
-        # 1. Project instructions (AGENTS.md)
-        instructions = self.instruction_loader.load_instructions()
-        if instructions:
-            parts.append(instructions)
-
-        # 2. Static environment metadata (no timestamps or dirty working-tree lists)
+        # 1. Static environment metadata (no timestamps or dirty working-tree lists)
         info = self.discovery.discover()
         env_lines = [
             "<environment>",
@@ -61,9 +67,39 @@ class ContextBuilder:
         if info.test_commands:
             env_lines.append(f"test_commands: {', '.join(info.test_commands)}")
         env_lines.append("</environment>")
+        env_block = "\n".join(env_lines)
 
-        parts.append("\n".join(env_lines))
+        # 2. Project instructions (AGENTS.md), bounded so discovery + AGENTS.md <= discovery_cap
+        discovery_cap = self.context_config.effective_discovery_cap(self.budget.max_context_tokens)
+        env_tokens = TokenEstimator.estimate_text(env_block)
+        agents_budget = max(0, discovery_cap - env_tokens)
+        instructions = self.instruction_loader.load_instructions(max_tokens=agents_budget)
+        if instructions:
+            parts.append(instructions)
+
+        parts.append(env_block)
         return "\n\n".join(parts)
+
+    def build_retrieved_context(
+        self,
+        user_query: str,
+        recent_files: Optional[List[str]] = None,
+    ) -> Optional[str]:
+        """Run quality-gated snippet retrieval bounded by retrieval_cap."""
+        if not user_query or not user_query.strip():
+            return None
+        retrieval_cap = self.context_config.effective_retrieval_cap(self.budget.max_context_tokens)
+        snippets = self.ranker.retrieve_snippets(
+            user_query,
+            recent_files=recent_files,
+            max_tokens=retrieval_cap,
+            min_score=self.context_config.retrieval_min_score,
+            max_snippet_lines=self.context_config.retrieval_max_snippet_lines,
+        )
+        if not snippets:
+            return None
+        body = "\n\n".join(s.content for s in snippets)
+        return f"<retrieved-context>\n{body}\n</retrieved-context>"
 
     def build_volatile_context(
         self,
