@@ -183,7 +183,11 @@ class AgentRuntime:
     ) -> AsyncIterator[AgentEvent]:
         """Run an execution turn on the given session state."""
         p_cfg = self.config.providers.get(state.provider_name)
-        provider = create_provider(name=state.provider_name, config=p_cfg)
+        provider = create_provider(
+            name=state.provider_name,
+            config=p_cfg,
+            capability_overrides=self.config.capabilities,
+        )
 
         loop = AgentLoop(
             provider=provider,

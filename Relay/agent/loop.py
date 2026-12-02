@@ -1,5 +1,6 @@
 """Core agent execution loop with streaming, tool dispatch, and eventing (Section 7.2)."""
 
+import asyncio
 import json
 import time
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ from Relay.agent.messages import (
     user_message,
     validate_and_repair_history,
 )
-from Relay.agent.retries import RetryPolicy
+from Relay.agent.retries import RetryPolicy, is_transient_error
 from Relay.agent.state import AgentState
 from Relay.agent.stop_conditions import StopConditionEvaluator
 from Relay.config.schemas import ElisionConfig, RootConfig, ToolLimitsConfig
@@ -26,6 +27,7 @@ from Relay.context.tokenizer import TokenEstimator
 from Relay.providers.base import LLMProvider, ModelRequest, ToolCall, UsageInfo
 from Relay.providers.factory import create_provider
 from Relay.security.injection import detect_prompt_injection, is_untrusted_source
+from Relay.security.permissions import PermissionAction
 from Relay.security.snapshots import SnapshotManager
 from Relay.storage.event_store import EventStore
 from Relay.storage.session_store import SessionStore
@@ -68,6 +70,7 @@ class AgentLoop:
         event_store: EventStore,
         config: RootConfig,
         base_system_prompt: str,
+        retry_policy: Optional[RetryPolicy] = None,
     ):
         self.provider = provider
         self.tool_registry = tool_registry
@@ -76,7 +79,7 @@ class AgentLoop:
         self.event_store = event_store
         self.config = config
         self.base_system_prompt = base_system_prompt
-        self.retry_policy = RetryPolicy()
+        self.retry_policy = retry_policy or RetryPolicy()
 
     async def run_turn(
         self,
@@ -132,6 +135,12 @@ class AgentLoop:
         # 2. Agent cycle
         tool_validation_retries = 0
         overflow_retries = 0
+        truncation_retries = 0
+        active_correction_idx: Optional[int] = None
+        output_tokens_override: Optional[int] = None
+        active_provider: LLMProvider = self.provider
+        failover_provider: Optional[LLMProvider] = None
+        failover_used = False
         read_only_tools = {
             "list_files",
             "find_files",
@@ -317,9 +326,35 @@ class AgentLoop:
                 metadata=payload,
             )
 
-        while True:
+        def _effective_max_context() -> int:
+            configured = self.config.agent.max_context_tokens
+            caps_fn = getattr(active_provider, "get_capabilities", None)
+            if callable(caps_fn):
+                try:
+                    caps = caps_fn(state.model_name)
+                    m_ctx = getattr(caps, "max_context_tokens", None)
+                    if isinstance(m_ctx, int) and m_ctx > 0:
+                        return min(configured, m_ctx)
+                except Exception:
+                    pass
+            return configured
+
+        def _set_correction_message(text: str) -> None:
+            nonlocal active_correction_idx
+            if (
+                active_correction_idx is not None
+                and 0 <= active_correction_idx < len(state.messages)
+                and state.messages[active_correction_idx].role == "user"
+            ):
+                state.messages[active_correction_idx] = user_message(text)
+            else:
+                active_correction_idx = len(state.messages)
+                state.messages.append(user_message(text))
+
+        try:
+         while True:
             comp_cfg = self.config.context.compaction
-            max_ctx = self.config.agent.max_context_tokens
+            max_ctx = _effective_max_context()
             current_ctx_tokens = ContextCompactor.effective_context_tokens(
                 state.context_tokens, state.messages
             )
@@ -350,6 +385,7 @@ class AgentLoop:
                 turn_tool_calls=turn_tool_calls,
                 elapsed_seconds=elapsed,
                 config=self.config.agent,
+                max_context_tokens_override=max_ctx,
             )
             if stop_check:
                 reason, reason_msg = stop_check
@@ -413,6 +449,7 @@ class AgentLoop:
                 messages=fitted_messages,
                 tools=tool_schemas if tool_schemas else None,
                 temperature=0.2,
+                max_output_tokens=output_tokens_override,
                 timeout=float(self.config.terminal.timeout_seconds),
                 provider_options={"session_id": state.session_id},
             )
@@ -428,49 +465,128 @@ class AgentLoop:
                 message=f"Requesting completion from {state.provider_name}/{state.model_name}",
             )
 
-            # Stream or generate
+            # Stream or generate with transient retry, stream-drop safety, and optional failover
             assistant_content_parts: List[str] = []
             collected_tool_calls: List[ToolCall] = []
             iter_usage: UsageInfo | None = None
+            completion_finish_reason = "stop"
+            transient_attempt = 0
+            terminal_error: Optional[Exception] = None
 
-            try:
-                if self.config.agent.stream:
-                    async for event in self.provider.stream(req):
-                        if event.event_type == "text_delta" and event.text_delta:
-                            assistant_content_parts.append(event.text_delta)
-                            yield AgentEvent(
-                                event_type="text_delta",
-                                session_id=state.session_id,
-                                turn=state.turn_count,
-                                text_delta=event.text_delta,
-                            )
-                        elif event.event_type == "tool_call_delta" and event.tool_call:
-                            collected_tool_calls.append(event.tool_call)
+            while True:
+                assistant_content_parts = []
+                collected_tool_calls = []
+                pending_tool_calls: List[ToolCall] = []
+                iter_usage = None
+                completion_finish_reason = "stop"
+                try:
+                    if self.config.agent.stream:
+                        async for event in active_provider.stream(req):
+                            if event.event_type == "text_delta" and event.text_delta:
+                                assistant_content_parts.append(event.text_delta)
+                                yield AgentEvent(
+                                    event_type="text_delta",
+                                    session_id=state.session_id,
+                                    turn=state.turn_count,
+                                    text_delta=event.text_delta,
+                                )
+                            elif event.event_type == "tool_call_delta" and event.tool_call:
+                                # Buffer tool calls until stream completes cleanly so mid-stream drops never leak partial calls
+                                pending_tool_calls.append(event.tool_call)
+                            elif event.event_type == "usage" and event.usage:
+                                iter_usage = event.usage
+                            elif event.event_type == "completion":
+                                if event.finish_reason:
+                                    completion_finish_reason = event.finish_reason
+                                if event.usage and iter_usage is None:
+                                    iter_usage = event.usage
+                        collected_tool_calls.extend(pending_tool_calls)
+                        for tc_ev in collected_tool_calls:
                             yield AgentEvent(
                                 event_type="tool_call_delta",
                                 session_id=state.session_id,
                                 turn=state.turn_count,
-                                tool_call=event.tool_call,
+                                tool_call=tc_ev,
                             )
-                        elif event.event_type == "usage" and event.usage:
-                            iter_usage = event.usage
-                        elif event.event_type == "completion" and event.usage and iter_usage is None:
-                            iter_usage = event.usage
-                else:
-                    res = await self.provider.generate(req)
-                    if res.content:
-                        assistant_content_parts.append(res.content)
-                        yield AgentEvent(
-                            event_type="text_delta",
-                            session_id=state.session_id,
-                            turn=state.turn_count,
-                            text_delta=res.content,
-                        )
-                    if res.tool_calls:
-                        collected_tool_calls.extend(res.tool_calls)
-                    if res.usage:
-                        iter_usage = res.usage
-            except Exception as e:
+                    else:
+                        res = await active_provider.generate(req)
+                        if res.finish_reason:
+                            completion_finish_reason = res.finish_reason
+                        if res.content:
+                            assistant_content_parts.append(res.content)
+                            yield AgentEvent(
+                                event_type="text_delta",
+                                session_id=state.session_id,
+                                turn=state.turn_count,
+                                text_delta=res.content,
+                            )
+                        if res.tool_calls:
+                            collected_tool_calls.extend(res.tool_calls)
+                        if res.usage:
+                            iter_usage = res.usage
+                    break
+                except Exception as exc:
+                    # Discard partial tool calls on any mid-stream drop
+                    pending_tool_calls.clear()
+                    if not is_replay and is_transient_error(exc):
+                        if transient_attempt < self.retry_policy.max_retries:
+                            delay = self.retry_policy.get_delay(transient_attempt, error=exc)
+                            transient_attempt += 1
+                            self.event_store.record_event(
+                                event_type="retry_attempt",
+                                payload={
+                                    "attempt": transient_attempt,
+                                    "delay_s": delay,
+                                    "error": str(exc),
+                                },
+                                session_id=state.session_id,
+                            )
+                            yield AgentEvent(
+                                event_type="retry_attempt",
+                                session_id=state.session_id,
+                                turn=state.turn_count,
+                                message=f"Transient provider error ({exc}); retrying in {delay}s ({transient_attempt}/{self.retry_policy.max_retries})",
+                            )
+                            if delay > 0:
+                                await asyncio.sleep(delay)
+                            continue
+
+                        fb_provider = self.config.agent.fallback_provider
+                        fb_model = self.config.agent.fallback_model
+                        if (fb_provider or fb_model) and not failover_used:
+                            failover_used = True
+                            prev_ref = f"{state.provider_name}/{state.model_name}"
+                            target_p = fb_provider or state.provider_name
+                            fb_cfg = self.config.providers.get(target_p)
+                            target_m = fb_model or (fb_cfg.model if fb_cfg and fb_cfg.model else state.model_name)
+                            if target_p != state.provider_name:
+                                failover_provider = create_provider(
+                                    name=target_p,
+                                    config=fb_cfg,
+                                    capability_overrides=self.config.capabilities,
+                                )
+                                active_provider = failover_provider
+                            state.provider_name = target_p
+                            state.model_name = target_m
+                            req = req.model_copy(update={"model": target_m})
+                            transient_attempt = 0
+                            self.event_store.record_event(
+                                event_type="provider_failover",
+                                payload={"from": prev_ref, "to": f"{target_p}/{target_m}", "error": str(exc)},
+                                session_id=state.session_id,
+                            )
+                            yield AgentEvent(
+                                event_type="retry_attempt",
+                                session_id=state.session_id,
+                                turn=state.turn_count,
+                                message=f"Failed over from {prev_ref} to {target_p}/{target_m}",
+                            )
+                            continue
+                    terminal_error = exc
+                    break
+
+            if terminal_error is not None:
+                e = terminal_error
                 err_str = str(e)
                 err_lower = err_str.lower()
                 is_tool_parse_err = (
@@ -499,7 +615,7 @@ class AgentLoop:
                         )
                         retry_msg = f"Model called undeclared tool; prompting correction ({tool_validation_retries}/3)"
 
-                    state.messages.append(user_message(correction_text))
+                    _set_correction_message(correction_text)
                     yield AgentEvent(
                         event_type="retry_attempt",
                         session_id=state.session_id,
@@ -532,7 +648,50 @@ class AgentLoop:
                 state.last_error = err_str
                 break
 
+            # Detect max_tokens cutoff leaving unterminated tool-call JSON -> never execute truncated calls
+            if completion_finish_reason in ("length", "max_tokens") and collected_tool_calls:
+                has_unterminated = False
+                for tc_chk in collected_tool_calls:
+                    try:
+                        tc_chk.parse_arguments_strict()
+                    except ValueError:
+                        has_unterminated = True
+                        break
+                if has_unterminated and truncation_retries < 2:
+                    truncation_retries += 1
+                    if self.config.agent.max_output_tokens_bump is not None:
+                        output_tokens_override = self.config.agent.max_output_tokens_bump
+                    self.event_store.record_event(
+                        event_type="tool_call_truncated",
+                        payload={
+                            "finish_reason": completion_finish_reason,
+                            "tools": [tc_chk.name for tc_chk in collected_tool_calls],
+                            "iteration": state.iteration_count,
+                        },
+                        session_id=state.session_id,
+                    )
+                    _set_correction_message(
+                        "Your previous response was cut off by max_tokens (finish_reason=length) with an incomplete tool-call JSON payload. "
+                        "Do not repeat a huge write; emit a smaller targeted edit or split the change into smaller steps."
+                    )
+                    yield AgentEvent(
+                        event_type="retry_attempt",
+                        session_id=state.session_id,
+                        turn=state.turn_count,
+                        message=f"Output truncated at max_tokens with incomplete tool JSON; retrying with smaller-edit guidance ({truncation_retries}/2)",
+                    )
+                    state.iteration_count += 1
+                    continue
+
             full_content = "".join(assistant_content_parts)
+            if (
+                active_correction_idx is not None
+                and active_correction_idx == len(state.messages) - 1
+                and state.messages[active_correction_idx].role == "user"
+            ):
+                # Drop transient self-correction prompt once provider succeeds cleanly (Section 7.4)
+                state.messages.pop(active_correction_idx)
+            active_correction_idx = None
 
             if iter_usage is None:
                 est_completion = TokenEstimator.estimate_text(
@@ -721,7 +880,7 @@ class AgentLoop:
                 )
                 break
 
-            # Execute tool calls
+            # Execute tool calls (batch independent read-only calls concurrently via asyncio.gather)
             sec_cfg = self.config.security
             wrap_untrusted = sec_cfg.prompt_injection_hardening and sec_cfg.wrap_tool_outputs
             taint_enabled = sec_cfg.prompt_injection_hardening and sec_cfg.taint_gating
@@ -729,13 +888,32 @@ class AgentLoop:
             executed_fresh_call = False
             had_file_change_in_iter = False
             had_new_unique_call_in_iter = False
+            pm = self.tool_registry.permission_manager
+
+            def _is_concurrent_readonly(tool_call: ToolCall, parsed_args: dict) -> bool:
+                if tool_call.name not in read_only_tools:
+                    return False
+                if pm is None:
+                    return True
+                tool_obj = self.tool_registry.get_tool(tool_call.name)
+                if tool_obj is None:
+                    return False
+                act, _ = pm.evaluate_tool(
+                    tool_name=tool_call.name,
+                    category=tool_obj.category,
+                    arguments=parsed_args,
+                    tainted=state.tainted,
+                )
+                return act == PermissionAction.ALLOW
+
+            # Pre-resolve non-cached, valid calls so contiguous read-only runs can run concurrently
+            call_entries: List[dict] = []
             for tc in unique_tool_calls:
                 turn_tool_calls += 1
                 call_id = tc.id or f"call_{turn_tool_calls}"
                 canonical_key = (tc.name, _canonical_args(tc.arguments))
                 tool_exec_context.tainted = state.tainted
 
-                # Guard against repeating unchanged read calls or already-rejected identical calls
                 if tc.name in read_only_tools and canonical_key in read_cache:
                     from Relay.tools.base import ToolResult
 
@@ -790,9 +968,19 @@ class AgentLoop:
                     tool_call=tc,
                 )
 
-                # Parse arguments once strictly before dispatching
                 try:
-                    args = tc.parse_arguments_strict()
+                    args, repaired_steps = tc.parse_arguments_with_repair()
+                    if repaired_steps:
+                        tc.arguments = json.dumps(args)
+                        self.event_store.record_event(
+                            event_type="json_repaired",
+                            payload={
+                                "call_id": call_id,
+                                "tool": tc.name,
+                                "repairs": repaired_steps,
+                            },
+                            session_id=state.session_id,
+                        )
                 except ValueError as parse_err:
                     from Relay.tools.base import ToolResult
 
@@ -834,216 +1022,260 @@ class AgentLoop:
                     )
                     continue
 
-                self.session_store.record_tool_call(
-                    session_id=state.session_id,
-                    call_id=call_id,
-                    tool_name=tc.name,
-                    arguments=args,
-                    status="executing",
+                call_entries.append(
+                    {
+                        "tc": tc,
+                        "call_id": call_id,
+                        "args": args,
+                        "canonical_key": canonical_key,
+                        "concurrent_ok": _is_concurrent_readonly(tc, args),
+                    }
                 )
 
-                yield AgentEvent(
-                    event_type="tool_call_started",
-                    session_id=state.session_id,
-                    turn=state.turn_count,
-                    tool_call=tc,
-                )
-
-                # Execute with permission and error containment
-                if (
-                    tc.name in mutating_tools
-                    and self.config.workspace.git_safety_ref
-                    and not state.git_safety_ref
-                ):
-                    from Relay.security.snapshots import create_git_safety_ref
-
-                    ref = create_git_safety_ref(state.workspace_root, state.session_id)
-                    if ref:
-                        state.git_safety_ref = ref
-                        self.event_store.record_event(
-                            event_type="git_safety_ref_created",
-                            payload={"ref": ref},
-                            session_id=state.session_id,
-                        )
-
-                tool_result = self.tool_registry.execute(
-                    name=tc.name,
-                    arguments=args,
-                    context=tool_exec_context,
-                )
-
-                # Record full tool result in database while model receives truncated content
-                full_output = (
-                    tool_result.raw_content
-                    if tool_result.raw_content is not None
-                    else tool_result.content
-                )
-                redaction_meta = json.dumps(tool_result.metadata) if tool_result.metadata else None
-                self.session_store.record_tool_result(
-                    call_id=call_id,
-                    output=full_output,
-                    exit_code=tool_result.exit_code,
-                    redaction_metadata=redaction_meta,
-                )
-
-                if tool_result.success:
-                    if tc.name in read_only_tools:
-                        read_cache[canonical_key] = tool_result.content
-                    elif tc.name in mutating_tools:
-                        read_cache.clear()
-                        failed_calls.clear()
+            # Group contiguous concurrent-safe read-only calls into parallel batches
+            entry_idx = 0
+            while entry_idx < len(call_entries):
+                entry = call_entries[entry_idx]
+                if entry["concurrent_ok"]:
+                    batch = [entry]
+                    j = entry_idx + 1
+                    while j < len(call_entries) and call_entries[j]["concurrent_ok"]:
+                        batch.append(call_entries[j])
+                        j += 1
+                    entry_idx = j
                 else:
-                    if tool_result.error == "user_instructed":
-                        elision_state.instructed_call_ids.add(call_id)
-                    elif tool_result.error in ("user_denied", "permission_denied"):
-                        elision_state.denied_call_ids.add(call_id)
-                        state.denied_actions.append(
-                            {
-                                "tool": tc.name,
-                                "error": str(tool_result.error),
-                                "target": str(args.get("command") or args.get("path") or ""),
-                                "reason": tool_result.content,
-                            }
-                        )
-                    elif tool_result.error in ("invalid_arguments", "tool_not_found"):
-                        elision_state.invalid_call_ids.add(call_id)
-                    else:
-                        elision_state.failed_call_ids.add(call_id)
-                    if tc.name not in read_only_tools and tool_result.error != "user_instructed":
-                        failed_calls.add(canonical_key)
+                    batch = [entry]
+                    entry_idx += 1
 
-                # Check if tool resulted in file modification or todo/test progress
-                if tc.name == "todo_write" and tool_result.success:
-                    self.event_store.record_event(
-                        event_type="todo_updated",
-                        payload={"todos": [dict(t) for t in state.todos]},
+                for item in batch:
+                    self.session_store.record_tool_call(
                         session_id=state.session_id,
+                        call_id=item["call_id"],
+                        tool_name=item["tc"].name,
+                        arguments=item["args"],
+                        status="executing",
                     )
                     yield AgentEvent(
-                        event_type="todo_updated",
+                        event_type="tool_call_started",
                         session_id=state.session_id,
                         turn=state.turn_count,
-                        metadata={"todos": [dict(t) for t in state.todos]},
+                        tool_call=item["tc"],
                     )
 
-                if tc.name in ("write_file", "edit_file", "multi_edit", "apply_patch") and tool_result.success:
-                    had_file_change_in_iter = True
-                    tests_run_since_last_edit = False
-                    file_path = args.get("path", "")
-                    if file_path:
-                        state.add_changed_file(file_path)
-                        if file_path not in turn_changed_files:
-                            turn_changed_files.append(file_path)
+                if len(batch) > 1:
+                    sem = asyncio.Semaphore(max(1, self.config.agent.max_parallel_tools))
+
+                    async def _run_ro(item_dict: dict) -> object:
+                        async with sem:
+                            return await asyncio.to_thread(
+                                self.tool_registry.execute,
+                                name=item_dict["tc"].name,
+                                arguments=item_dict["args"],
+                                context=tool_exec_context,
+                            )
+
+                    batch_results = await asyncio.gather(*(_run_ro(it) for it in batch))
+                else:
+                    it0 = batch[0]
+                    if (
+                        it0["tc"].name in mutating_tools
+                        and self.config.workspace.git_safety_ref
+                        and not state.git_safety_ref
+                    ):
+                        from Relay.security.snapshots import create_git_safety_ref
+
+                        ref = create_git_safety_ref(state.workspace_root, state.session_id)
+                        if ref:
+                            state.git_safety_ref = ref
+                            self.event_store.record_event(
+                                event_type="git_safety_ref_created",
+                                payload={"ref": ref},
+                                session_id=state.session_id,
+                            )
+                    batch_results = [
+                        self.tool_registry.execute(
+                            name=it0["tc"].name,
+                            arguments=it0["args"],
+                            context=tool_exec_context,
+                        )
+                    ]
+
+                for item, tool_result in zip(batch, batch_results):
+                    tc = item["tc"]
+                    call_id = item["call_id"]
+                    args = item["args"]
+                    canonical_key = item["canonical_key"]
+
+                    # Record full tool result in database while model receives truncated content
+                    full_output = (
+                        tool_result.raw_content
+                        if tool_result.raw_content is not None
+                        else tool_result.content
+                    )
+                    redaction_meta = json.dumps(tool_result.metadata) if tool_result.metadata else None
+                    self.session_store.record_tool_result(
+                        call_id=call_id,
+                        output=full_output,
+                        exit_code=tool_result.exit_code,
+                        redaction_metadata=redaction_meta,
+                    )
+
+                    if tool_result.success:
+                        if tc.name in read_only_tools:
+                            read_cache[canonical_key] = tool_result.content
+                        elif tc.name in mutating_tools:
+                            read_cache.clear()
+                            failed_calls.clear()
+                    else:
+                        if tool_result.error == "user_instructed":
+                            elision_state.instructed_call_ids.add(call_id)
+                        elif tool_result.error in ("user_denied", "permission_denied"):
+                            elision_state.denied_call_ids.add(call_id)
+                            state.denied_actions.append(
+                                {
+                                    "tool": tc.name,
+                                    "error": str(tool_result.error),
+                                    "target": str(args.get("command") or args.get("path") or ""),
+                                    "reason": tool_result.content,
+                                }
+                            )
+                        elif tool_result.error in ("invalid_arguments", "tool_not_found"):
+                            elision_state.invalid_call_ids.add(call_id)
+                        else:
+                            elision_state.failed_call_ids.add(call_id)
+                        if tc.name not in read_only_tools and tool_result.error != "user_instructed":
+                            failed_calls.add(canonical_key)
+
+                    if tc.name == "todo_write" and tool_result.success:
+                        self.event_store.record_event(
+                            event_type="todo_updated",
+                            payload={"todos": [dict(t) for t in state.todos]},
+                            session_id=state.session_id,
+                        )
                         yield AgentEvent(
-                            event_type="file_changed",
+                            event_type="todo_updated",
                             session_id=state.session_id,
                             turn=state.turn_count,
-                            file_path=file_path,
-                            message=f"Modified file: {file_path}",
+                            metadata={"todos": [dict(t) for t in state.todos]},
                         )
 
-                if (
-                    (tc.name == "run_tests" or (tc.name == "run_command" and looks_like_test_command(str(args.get("command", "")))))
-                    and tool_result.error not in ("permission_denied", "user_denied", "user_instructed", "invalid_arguments")
-                ):
-                    tests_run_since_last_edit = True
+                    if tc.name in ("write_file", "edit_file", "multi_edit", "apply_patch") and tool_result.success:
+                        had_file_change_in_iter = True
+                        tests_run_since_last_edit = False
+                        file_path = args.get("path", "")
+                        if file_path:
+                            state.add_changed_file(file_path)
+                            if file_path not in turn_changed_files:
+                                turn_changed_files.append(file_path)
+                            yield AgentEvent(
+                                event_type="file_changed",
+                                session_id=state.session_id,
+                                turn=state.turn_count,
+                                file_path=file_path,
+                                message=f"Modified file: {file_path}",
+                            )
 
-                if tool_result.success:
-                    yield AgentEvent(
-                        event_type="tool_call_completed",
-                        session_id=state.session_id,
-                        turn=state.turn_count,
-                        tool_call=tc,
-                        tool_result=tool_result,
-                    )
-                else:
-                    yield AgentEvent(
-                        event_type="tool_call_failed",
-                        session_id=state.session_id,
-                        turn=state.turn_count,
-                        tool_call=tc,
-                        tool_result=tool_result,
-                        error=tool_result.error,
-                    )
+                    if (
+                        (tc.name == "run_tests" or (tc.name == "run_command" and looks_like_test_command(str(args.get("command", "")))))
+                        and tool_result.error not in ("permission_denied", "user_denied", "user_instructed", "invalid_arguments")
+                    ):
+                        tests_run_since_last_edit = True
 
-                # Append tool result message to conversation
-                should_wrap = wrap_untrusted and tool_result.error != "user_instructed"
-                if taint_enabled and tool_result.error not in ("user_instructed", "user_denied", "permission_denied"):
-                    inj_match = detect_prompt_injection(full_output) or detect_prompt_injection(tool_result.content)
-                    untrusted_src = is_untrusted_source(
-                        tc.name,
-                        args,
-                        workspace_root=state.workspace_root,
-                    )
-                    if inj_match:
-                        reason = f"prompt injection heuristic ({inj_match})"
-                        state.set_taint(
-                            reason=reason,
-                            source=tc.name,
-                            ttl_iterations=sec_cfg.taint_ttl_iterations,
-                        )
-                        tainted_in_iter = True
-                        tool_exec_context.tainted = True
-                        self.event_store.record_event(
-                            event_type="taint_set",
-                            payload={
-                                "reason": reason,
-                                "source": tc.name,
-                                "match": inj_match,
-                                "call_id": call_id,
-                                "ttl_iterations": sec_cfg.taint_ttl_iterations,
-                            },
-                            session_id=state.session_id,
-                        )
+                    if tool_result.success:
                         yield AgentEvent(
-                            event_type="security_warning",
+                            event_type="tool_call_completed",
                             session_id=state.session_id,
                             turn=state.turn_count,
                             tool_call=tc,
-                            message=(
-                                f"Untrusted output from '{tc.name}' matched prompt-injection heuristic "
-                                f"({inj_match}); requiring approval for sensitive actions."
-                            ),
-                            metadata={
-                                "match": inj_match,
-                                "source": tc.name,
-                                "tainted": True,
-                            },
+                            tool_result=tool_result,
                         )
-                    elif untrusted_src:
-                        reason = "untrusted external content source"
-                        state.set_taint(
-                            reason=reason,
-                            source=tc.name,
-                            ttl_iterations=sec_cfg.taint_ttl_iterations,
-                        )
-                        tainted_in_iter = True
-                        tool_exec_context.tainted = True
-                        self.event_store.record_event(
-                            event_type="taint_set",
-                            payload={
-                                "reason": reason,
-                                "source": tc.name,
-                                "call_id": call_id,
-                                "ttl_iterations": sec_cfg.taint_ttl_iterations,
-                            },
+                    else:
+                        yield AgentEvent(
+                            event_type="tool_call_failed",
                             session_id=state.session_id,
+                            turn=state.turn_count,
+                            tool_call=tc,
+                            tool_result=tool_result,
+                            error=tool_result.error,
                         )
 
-                t_msg = tool_result_message(
-                    call_id,
-                    tool_result,
-                    tool_name=tc.name,
-                    wrap_untrusted=should_wrap,
-                )
-                state.messages.append(t_msg)
-                stored_tool = serialize_for_storage(t_msg)
-                self.session_store.append_message(
-                    session_id=state.session_id,
-                    role=stored_tool["role"],
-                    content=stored_tool["content"],
-                    raw_payload=stored_tool["raw_payload"],
-                )
+                    should_wrap = wrap_untrusted and tool_result.error != "user_instructed"
+                    if taint_enabled and tool_result.error not in ("user_instructed", "user_denied", "permission_denied"):
+                        inj_match = detect_prompt_injection(full_output) or detect_prompt_injection(tool_result.content)
+                        untrusted_src = is_untrusted_source(
+                            tc.name,
+                            args,
+                            workspace_root=state.workspace_root,
+                        )
+                        if inj_match:
+                            reason = f"prompt injection heuristic ({inj_match})"
+                            state.set_taint(
+                                reason=reason,
+                                source=tc.name,
+                                ttl_iterations=sec_cfg.taint_ttl_iterations,
+                            )
+                            tainted_in_iter = True
+                            tool_exec_context.tainted = True
+                            self.event_store.record_event(
+                                event_type="taint_set",
+                                payload={
+                                    "reason": reason,
+                                    "source": tc.name,
+                                    "match": inj_match,
+                                    "call_id": call_id,
+                                    "ttl_iterations": sec_cfg.taint_ttl_iterations,
+                                },
+                                session_id=state.session_id,
+                            )
+                            yield AgentEvent(
+                                event_type="security_warning",
+                                session_id=state.session_id,
+                                turn=state.turn_count,
+                                tool_call=tc,
+                                message=(
+                                    f"Untrusted output from '{tc.name}' matched prompt-injection heuristic "
+                                    f"({inj_match}); requiring approval for sensitive actions."
+                                ),
+                                metadata={
+                                    "match": inj_match,
+                                    "source": tc.name,
+                                    "tainted": True,
+                                },
+                            )
+                        elif untrusted_src:
+                            reason = "untrusted external content source"
+                            state.set_taint(
+                                reason=reason,
+                                source=tc.name,
+                                ttl_iterations=sec_cfg.taint_ttl_iterations,
+                            )
+                            tainted_in_iter = True
+                            tool_exec_context.tainted = True
+                            self.event_store.record_event(
+                                event_type="taint_set",
+                                payload={
+                                    "reason": reason,
+                                    "source": tc.name,
+                                    "call_id": call_id,
+                                    "ttl_iterations": sec_cfg.taint_ttl_iterations,
+                                },
+                                session_id=state.session_id,
+                            )
+
+                    t_msg = tool_result_message(
+                        call_id,
+                        tool_result,
+                        tool_name=tc.name,
+                        wrap_untrusted=should_wrap,
+                    )
+                    state.messages.append(t_msg)
+                    stored_tool = serialize_for_storage(t_msg)
+                    self.session_store.append_message(
+                        session_id=state.session_id,
+                        role=stored_tool["role"],
+                        content=stored_tool["content"],
+                        raw_payload=stored_tool["raw_payload"],
+                    )
 
             if not executed_fresh_call:
                 consecutive_all_duplicate_iters += 1
@@ -1126,3 +1358,6 @@ class AgentLoop:
                     message=wrap_msg,
                     metadata={"reason": "limit_approaching"},
                 )
+        finally:
+            if failover_provider is not None and hasattr(failover_provider, "aclose"):
+                await failover_provider.aclose()

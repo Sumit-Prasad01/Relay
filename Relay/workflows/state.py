@@ -39,7 +39,7 @@ class WorkflowState(BaseModel):
     # Control bounds
     errors: List[str] = Field(default_factory=list)
     iteration_count: int = 0
-    max_repair_count: int = 3
+    max_repair_count: int = 2
     repair_count: int = 0
     is_completed: bool = False
     final_summary: str = ""

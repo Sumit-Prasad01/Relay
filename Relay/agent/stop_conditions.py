@@ -14,6 +14,7 @@ class StopConditionEvaluator:
         turn_tool_calls: int,
         elapsed_seconds: float,
         config: AgentConfig,
+        max_context_tokens_override: Optional[int] = None,
     ) -> Optional[Tuple[str, str]]:
         """
         Evaluate stop conditions.
@@ -45,10 +46,15 @@ class StopConditionEvaluator:
             )
 
         # 5. Context window limit (latest request prompt size, not cumulative spend)
-        if state.context_tokens >= config.max_context_tokens:
+        effective_ctx_limit = (
+            min(config.max_context_tokens, max_context_tokens_override)
+            if (max_context_tokens_override is not None and max_context_tokens_override > 0)
+            else config.max_context_tokens
+        )
+        if state.context_tokens >= effective_ctx_limit:
             return (
                 "token_limit",
-                f"Context size ({state.context_tokens}) exceeded max_context_tokens ({config.max_context_tokens}).",
+                f"Context size ({state.context_tokens}) exceeded max_context_tokens ({effective_ctx_limit}).",
             )
 
         # 6. Cumulative turn spend budget (0 disables)

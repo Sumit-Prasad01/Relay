@@ -18,6 +18,9 @@ class AgentConfig(BaseModel):
     verify_before_finish: bool = True
     no_progress_max_iterations: int = Field(default=5, ge=0, le=50)
     wrap_up_before_limit_iterations: int = Field(default=2, ge=0, le=10)
+    fallback_provider: Optional[str] = None
+    fallback_model: Optional[str] = None
+    max_output_tokens_bump: Optional[int] = Field(default=None, ge=256)
 
 
 class ProviderConfig(BaseModel):
@@ -28,6 +31,7 @@ class ProviderConfig(BaseModel):
     api_version: Optional[str] = None
     timeout_seconds: int = 60
     prompt_caching: bool = True
+    text_tool_fallback: bool = True
     options: Dict[str, Any] = Field(default_factory=dict)
 
 
@@ -124,6 +128,7 @@ class RootConfig(BaseModel):
 
     agent: AgentConfig = Field(default_factory=AgentConfig)
     providers: Dict[str, ProviderConfig] = Field(default_factory=dict)
+    capabilities: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
     terminal: TerminalConfig = Field(default_factory=TerminalConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)

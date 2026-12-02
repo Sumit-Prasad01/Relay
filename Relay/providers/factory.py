@@ -1,6 +1,6 @@
 """Provider factory (Section 6)."""
 
-from typing import Optional
+from typing import Any, Dict, Optional
 from Relay.config.schemas import ProviderConfig
 from Relay.config.secrets import SecretManager
 from Relay.providers.base import LLMProvider, ModelCapabilities
@@ -11,8 +11,9 @@ def create_provider(
     name: str,
     config: Optional[ProviderConfig] = None,
     api_key: Optional[str] = None,
+    capability_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> LLMProvider:
-    """Instantiate a provider adapter with configured secrets and base URL."""
+    """Instantiate a provider adapter with configured secrets, base URL, and capability overrides."""
     provider_cls = ProviderRegistry.get(name)
     resolved_api_key = api_key
 
@@ -31,11 +32,19 @@ def create_provider(
     )
     if config and hasattr(provider, "prompt_caching"):
         provider.prompt_caching = config.prompt_caching
-    if config and isinstance(config.options, dict):
-        raw_caps = config.options.get("model_capabilities")
-        reg = getattr(provider, "capabilities_registry", None)
-        if isinstance(raw_caps, dict) and reg is not None:
-            for model_key, cap_dict in raw_caps.items():
+    if config and hasattr(provider, "text_tool_fallback"):
+        provider.text_tool_fallback = config.text_tool_fallback
+
+    reg = getattr(provider, "capabilities_registry", None)
+    if reg is not None:
+        if isinstance(capability_overrides, dict):
+            for model_key, cap_dict in capability_overrides.items():
                 if isinstance(cap_dict, dict):
-                    reg._user_overrides[model_key] = ModelCapabilities.model_validate(cap_dict)
+                    reg._user_overrides[str(model_key).strip().lower()] = ModelCapabilities.model_validate(cap_dict)
+        if config and isinstance(config.options, dict):
+            raw_caps = config.options.get("model_capabilities")
+            if isinstance(raw_caps, dict):
+                for model_key, cap_dict in raw_caps.items():
+                    if isinstance(cap_dict, dict):
+                        reg._user_overrides[str(model_key).strip().lower()] = ModelCapabilities.model_validate(cap_dict)
     return provider

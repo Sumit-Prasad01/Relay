@@ -1,8 +1,9 @@
 """Debug-and-repair and test-and-repair workflows (Section 11.1 C & E)."""
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 from Relay.agent.messages import user_message
 from Relay.providers.base import LLMProvider, ModelRequest
+from Relay.tools.output_limits import reduce_test_output
 from Relay.tools.registry import ToolRegistry
 from Relay.workflows.checkpoints import WorkflowCheckpointer
 from Relay.workflows.state import WorkflowState
@@ -48,12 +49,13 @@ class TestAndRepairWorkflow:
                     self.checkpointer.save_checkpoint(state.workflow_id, state.session_id, "test_pass", state, status="completed")
                 return state
 
-            # 2. Diagnose failure and generate repair
+            # 2. Diagnose failure and generate repair using only the latest reduced failure output
             state.repair_count += 1
+            reduced_failure = reduce_test_output(test_res.content).text
             repair_prompt = (
                 f"Project tests failed (attempt {state.repair_count}/{state.max_repair_count}).\n"
-                f"Test failure output:\n```\n{test_res.content[:8000]}\n```\n\n"
-                f"Diagnose the cause of failure and use edit_file or write_file to apply the minimal fix."
+                f"Latest reduced test failure output:\n```\n{reduced_failure}\n```\n\n"
+                f"Diagnose the cause of failure and use edit_file or apply_patch to apply the minimal fix."
             )
 
             tool_schemas = self.tool_registry.get_schemas()

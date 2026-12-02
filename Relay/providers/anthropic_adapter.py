@@ -17,6 +17,11 @@ from Relay.providers.base import (
     UsageInfo,
 )
 from Relay.providers.capabilities import CapabilityRegistry
+from Relay.providers.text_tool_protocol import (
+    parse_text_tool_calls,
+    rewrite_request_for_text_tools,
+    should_use_text_tool_fallback,
+)
 from Relay.utils.errors import AuthenticationError, RateLimitError, NetworkTimeoutError, RelayError
 
 
@@ -32,10 +37,12 @@ class AnthropicProvider(BaseProvider):
         base_url: Optional[str] = None,
         timeout: float = 60.0,
         prompt_caching: bool = True,
+        text_tool_fallback: bool = True,
     ):
         super().__init__(name="anthropic", base_url=base_url or self.DEFAULT_BASE_URL, api_key=api_key, timeout=timeout)
         self.capabilities_registry = CapabilityRegistry()
         self.prompt_caching = prompt_caching
+        self.text_tool_fallback = text_tool_fallback
 
     def _headers(self) -> Dict[str, str]:
         return {
@@ -57,23 +64,53 @@ class AnthropicProvider(BaseProvider):
             last_block["cache_control"] = {"type": "ephemeral"}
             content[-1] = last_block
 
+    @staticmethod
+    def _to_blocks(content: Any) -> List[Dict[str, Any]]:
+        if isinstance(content, list):
+            return list(content)
+        if isinstance(content, str) and content:
+            return [{"type": "text", "text": content}]
+        return []
+
     def _convert_request(self, request: ModelRequest) -> Dict[str, Any]:
+        caps = self.get_capabilities(request.model)
+        supports_sys = caps.supports_system_prompt is not False
+        strict_alt = caps.requires_strict_alternation is not False
+
         system_prompts = []
         messages_payload: List[Dict[str, Any]] = []
 
+        def _append_normalized(role: str, content: Any, is_tool_result: bool = False) -> None:
+            if strict_alt and messages_payload and messages_payload[-1]["role"] == role:
+                prev_c = messages_payload[-1]["content"]
+                prev_is_tool = isinstance(prev_c, list) and any(
+                    isinstance(b, dict) and b.get("type") == "tool_result" for b in prev_c
+                )
+                # Merge consecutive same-role messages (coalescing tool_results with tool_results,
+                # and plain text user/assistant turns together, without folding trailing user turns into tool_result)
+                if (is_tool_result and prev_is_tool) or (not is_tool_result and not prev_is_tool):
+                    prev_blocks = self._to_blocks(prev_c)
+                    new_blocks = self._to_blocks(content)
+                    merged = prev_blocks + new_blocks
+                    if merged:
+                        messages_payload[-1]["content"] = merged
+                    return
+            messages_payload.append({"role": role, "content": content})
+
         for m in request.messages:
             if m.role == "system":
-                system_prompts.append(m.content)
+                if supports_sys:
+                    if m.content:
+                        system_prompts.append(m.content)
+                elif m.content:
+                    _append_normalized("user", f"[System Instructions]\n{m.content}")
             elif m.role == "tool":
                 block = {
                     "type": "tool_result",
                     "tool_use_id": m.tool_call_id or "",
                     "content": m.content,
                 }
-                if messages_payload and messages_payload[-1]["role"] == "user" and isinstance(messages_payload[-1]["content"], list):
-                    messages_payload[-1]["content"].append(block)
-                else:
-                    messages_payload.append({"role": "user", "content": [block]})
+                _append_normalized("user", [block], is_tool_result=True)
             elif m.role == "assistant" and m.tool_calls:
                 content_blocks: List[Dict[str, Any]] = []
                 if m.content:
@@ -85,11 +122,10 @@ class AnthropicProvider(BaseProvider):
                         "name": tc.name,
                         "input": tc.parsed_arguments(),
                     })
-                messages_payload.append({"role": "assistant", "content": content_blocks})
+                _append_normalized("assistant", content_blocks)
             else:
-                messages_payload.append({"role": m.role, "content": m.content})
+                _append_normalized(m.role, m.content)
 
-        caps = self.get_capabilities(request.model)
         use_explicit_cache = self.prompt_caching and caps.is_supported("supports_prompt_caching_explicit")
         breakpoints_used = 0
 
@@ -137,8 +173,17 @@ class AnthropicProvider(BaseProvider):
         return payload
 
     async def generate(self, request: ModelRequest) -> ModelResponse:
+        caps = self.get_capabilities(request.model)
+        use_text_tools = should_use_text_tool_fallback(
+            caps, request.tools, enabled=getattr(self, "text_tool_fallback", True)
+        )
+        eff_req = (
+            rewrite_request_for_text_tools(request, supports_system_prompt=(caps.supports_system_prompt is not False))
+            if use_text_tools
+            else request
+        )
         url = f"{self.base_url.rstrip('/')}/messages"
-        payload = self._convert_request(request)
+        payload = self._convert_request(eff_req)
 
         async with httpx.AsyncClient(timeout=request.timeout or self.timeout) as client:
             try:
@@ -149,7 +194,7 @@ class AnthropicProvider(BaseProvider):
                 raise RelayError(f"Error connecting to Anthropic: {e}")
 
             if res.status_code != 200:
-                self._handle_http_error(res.status_code, res.text)
+                self._handle_http_error(res.status_code, res.text, headers=res.headers)
 
             data = res.json()
 
@@ -168,22 +213,35 @@ class AnthropicProvider(BaseProvider):
                     )
                 )
 
+        content = "".join(content_parts)
+        if use_text_tools and not tool_calls and content:
+            content, tool_calls = parse_text_tool_calls(content)
+
         usage = None
         if "usage" in data:
             usage = self._parse_usage(data["usage"])
 
         return ModelResponse(
-            content="".join(content_parts),
+            content=content,
             tool_calls=tool_calls,
-            finish_reason=data.get("stop_reason", "stop"),
+            finish_reason=("tool_calls" if (use_text_tools and tool_calls) else data.get("stop_reason", "stop")),
             usage=usage,
             model=request.model,
             provider="anthropic",
         )
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelEvent]:
+        caps = self.get_capabilities(request.model)
+        use_text_tools = should_use_text_tool_fallback(
+            caps, request.tools, enabled=getattr(self, "text_tool_fallback", True)
+        )
+        eff_req = (
+            rewrite_request_for_text_tools(request, supports_system_prompt=(caps.supports_system_prompt is not False))
+            if use_text_tools
+            else request
+        )
         url = f"{self.base_url.rstrip('/')}/messages"
-        payload = self._convert_request(request)
+        payload = self._convert_request(eff_req)
         payload["stream"] = True
 
         async with httpx.AsyncClient(timeout=request.timeout or self.timeout) as client:
@@ -191,11 +249,12 @@ class AnthropicProvider(BaseProvider):
                 async with client.stream("POST", url, headers=self._headers(), json=payload) as response:
                     if response.status_code != 200:
                         err_body = await response.aread()
-                        self._handle_http_error(response.status_code, err_body.decode())
+                        self._handle_http_error(response.status_code, err_body.decode(), headers=response.headers)
 
                     current_tool_id = ""
                     current_tool_name = ""
                     tool_arg_chunks: List[str] = []
+                    accumulated_text: List[str] = []
                     stream_usage_raw: Dict[str, int] = {}
                     final_usage: Optional[UsageInfo] = None
                     finish_reason = "stop"
@@ -229,7 +288,11 @@ class AnthropicProvider(BaseProvider):
                         elif event_type == "content_block_delta":
                             delta = event.get("delta", {})
                             if delta.get("type") == "text_delta":
-                                yield ModelEvent(event_type="text_delta", text_delta=delta.get("text", ""))
+                                txt = delta.get("text", "")
+                                if use_text_tools:
+                                    accumulated_text.append(txt)
+                                else:
+                                    yield ModelEvent(event_type="text_delta", text_delta=txt)
                             elif delta.get("type") == "input_json_delta":
                                 tool_arg_chunks.append(delta.get("partial_json", ""))
 
@@ -262,6 +325,15 @@ class AnthropicProvider(BaseProvider):
                                     usage=final_usage,
                                 )
 
+                    if use_text_tools:
+                        clean_text, parsed_calls = parse_text_tool_calls("".join(accumulated_text))
+                        if clean_text:
+                            yield ModelEvent(event_type="text_delta", text_delta=clean_text)
+                        for tc in parsed_calls:
+                            yield ModelEvent(event_type="tool_call_delta", tool_call=tc)
+                        if parsed_calls and finish_reason in ("stop", "end_turn"):
+                            finish_reason = "tool_calls"
+
                     if final_usage is None and stream_usage_raw:
                         final_usage = self._parse_usage(stream_usage_raw)
                         yield ModelEvent(event_type="usage", usage=final_usage)
@@ -280,7 +352,7 @@ class AnthropicProvider(BaseProvider):
                 messages=[ModelMessage(role="user", content="ping")],
                 max_output_tokens=1,
             )
-            res = await self.generate(req)
+            await self.generate(req)
             return ProviderHealth(
                 healthy=True,
                 provider="anthropic",
@@ -361,9 +433,17 @@ class AnthropicProvider(BaseProvider):
             estimated=False,
         )
 
-    def _handle_http_error(self, status: int, text: str) -> None:
+    def _handle_http_error(self, status: int, text: str, headers: Optional[Any] = None) -> None:
         if status in (401, 403):
             raise AuthenticationError(f"Anthropic authentication failed ({status}): {text}")
         if status == 429:
-            raise RateLimitError(f"Anthropic rate limit reached ({status}): {text}")
+            details: Dict[str, Any] = {}
+            if headers:
+                ra = headers.get("retry-after") or headers.get("Retry-After")
+                if ra is not None:
+                    try:
+                        details["retry_after"] = float(ra)
+                    except ValueError:
+                        pass
+            raise RateLimitError(f"Anthropic rate limit reached ({status}): {text}", details=details)
         raise RelayError(f"Anthropic API returned error ({status}): {text}")

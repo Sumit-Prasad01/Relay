@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import fnmatch
 import re
+import tomllib
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from Relay.providers.base import ModelCapabilities
@@ -283,12 +285,42 @@ FAMILY_RULES: List[FamilyCapabilityRule] = [
 # Provider-level transport baselines (only fills fields still None/"unknown")
 PROVIDER_DEFAULTS: Dict[str, ModelCapabilities] = {
     "openai": ModelCapabilities(streaming=True, supports_prompt_caching=True, supports_prompt_caching_explicit=False, source="provider_default"),
-    "anthropic": ModelCapabilities(tool_calling=True, streaming=True, supports_prompt_caching=True, supports_prompt_caching_explicit=True, source="provider_default"),
+    "anthropic": ModelCapabilities(tool_calling=True, streaming=True, supports_prompt_caching=True, supports_prompt_caching_explicit=True, requires_strict_alternation=True, source="provider_default"),
     "groq": ModelCapabilities(streaming=True, supports_prompt_caching=True, supports_prompt_caching_explicit=False, source="provider_default"),
     "gemini": ModelCapabilities(streaming=True, supports_prompt_caching=True, supports_prompt_caching_explicit=False, source="provider_default"),
     "openrouter": ModelCapabilities(streaming=True, source="provider_default"),
     "ollama": ModelCapabilities(streaming=True, supports_prompt_caching=True, supports_prompt_caching_explicit=False, source="provider_default"),
 }
+
+
+def _load_bundled_capabilities_toml() -> None:
+    """Populate bundled model and provider defaults from capabilities.toml if present."""
+    toml_path = Path(__file__).resolve().parent / "capabilities.toml"
+    if not toml_path.is_file():
+        return
+    try:
+        raw = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+
+    providers_tbl = raw.get("providers")
+    if isinstance(providers_tbl, dict):
+        for name, data in providers_tbl.items():
+            if isinstance(data, dict):
+                entry = dict(data)
+                entry.setdefault("source", "provider_default")
+                PROVIDER_DEFAULTS[str(name).strip().lower()] = ModelCapabilities.model_validate(entry)
+
+    models_tbl = raw.get("models")
+    if isinstance(models_tbl, dict):
+        for model_id, data in models_tbl.items():
+            if isinstance(data, dict):
+                entry = dict(data)
+                entry.setdefault("source", "exact_registry")
+                KNOWN_CAPABILITIES[str(model_id).strip().lower()] = ModelCapabilities.model_validate(entry)
+
+
+_load_bundled_capabilities_toml()
 
 
 def _normalize_model_id(model: str) -> Tuple[str, str]:

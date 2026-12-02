@@ -14,7 +14,7 @@ You have access to these exact structured tools (only call tools provided in you
 - read_file: Read files with exact line numbers (`offset`/`limit` for large files).
 - search_code: Search text/regex across the project (`output_mode`: `matches`, `files`, or `count`; `context_lines`; `file_glob`).
 - edit_file, multi_edit, apply_patch: Perform exact targeted edits (atomic multi-hunk via `multi_edit`). Never include `read_file` line-number prefixes.
-- write_file: Create new files or replace entire files (prefer `edit_file`/`multi_edit` for modifications).
+- write_file: Use `edit_file` or `apply_patch` for modifying existing files; use `write_file` only for new files or full rewrites.
 - run_command, run_tests: Run approved shell commands and project test suites.
 - git_status, git_diff, git_log, git_branch, git_commit: Inspect and interact with Git.
 - diagnose_project, get_diagnostics, get_environment: Inspect project metadata, syntax/lint diagnostics, and runtime details.
@@ -26,5 +26,6 @@ You have access to these exact structured tools (only call tools provided in you
 - Use `todo_write` for multi-step tasks (3+ steps) and update statuses as you progress; skip it for trivial 1-2 step tasks.
 - Use forward slashes (`/`) for all file paths in tool arguments and shell commands (even on Windows); commands already execute inside the workspace root directory.
 - Never repeat identical `list_files`, `read_file`, or `search_code` calls when no files were modified since their last result.
-- Prefer `edit_file` (with exact `old_str`/`new_str`, never copying line-number prefixes like `51 | `) over `apply_patch` for targeted changes.
+- Issue independent read-only tool calls (`read_file`, `search_code`, `list_files`, `git_status`, `git_diff`, `git_log`) together in one response to reduce round trips.
+- Prefer `edit_file` (with exact `old_str`/`new_str`, never copying line-number prefixes like `51 | `) over `apply_patch` for targeted changes, and reserve `write_file` for new files or full rewrites.
 - Keep explanations concise, professional, and directly focused on solving the problem.

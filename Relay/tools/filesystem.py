@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import fnmatch
 from pathlib import Path
 from typing import Any
@@ -311,7 +312,10 @@ class ReadFileTool(BaseTool):
 
 class WriteFileTool(BaseTool):
     name = "write_file"
-    description = "Create a new file or overwrite an entire file. Prefer edit_file or multi_edit for targeted edits."
+    description = (
+        "Use edit_file or apply_patch for modifying existing files; "
+        "use write_file only for new files or full rewrites."
+    )
     category = "write"
     parameters = {
         "type": "object",
@@ -348,6 +352,18 @@ class WriteFileTool(BaseTool):
         syntax_warn = check_python_syntax(file_path, normalize_newlines(content), context)
         msg = f"Successfully wrote {len(content)} characters to {path_label}."
         meta: dict[str, Any] = {}
+        if before_snap is not None:
+            before_lines = normalize_newlines(before_snap.content).splitlines()
+            after_lines = normalize_newlines(content).splitlines()
+            if len(before_lines) >= 5 and len(after_lines) >= 5:
+                sim = difflib.SequenceMatcher(None, before_lines, after_lines).ratio()
+                if sim > 0.80:
+                    hint_msg = (
+                        "Note: Existing file shares >80% of lines with your write_file content; "
+                        "prefer edit_file or apply_patch for targeted edits to save output tokens."
+                    )
+                    msg += f"\n{hint_msg}"
+                    meta["prefer_targeted_edit_hint"] = True
         if syntax_warn:
             msg += f"\n{syntax_warn}"
             meta["syntax_warning"] = syntax_warn

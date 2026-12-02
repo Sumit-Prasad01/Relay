@@ -20,6 +20,11 @@ from Relay.providers.base import (
     ToolCall,
     UsageInfo,
 )
+from Relay.providers.text_tool_protocol import (
+    parse_text_tool_calls,
+    rewrite_request_for_text_tools,
+    should_use_text_tool_fallback,
+)
 from Relay.utils.errors import AuthenticationError, NetworkTimeoutError, RateLimitError, RelayError
 from Relay.utils.logging import get_logger, redact_secrets
 
@@ -99,6 +104,7 @@ class FakeProvider(BaseProvider):
         name: str = "fake",
         model_id: str = "fake-model",
         capabilities: Optional[ModelCapabilities] = None,
+        text_tool_fallback: bool = True,
     ):
         super().__init__(name=name, base_url="fake://local", api_key=None)
         self._turns: List[TurnSpec] = list(turns)
@@ -110,6 +116,7 @@ class FakeProvider(BaseProvider):
             max_context_tokens=128_000,
             max_output_tokens=4_096,
         )
+        self.text_tool_fallback = text_tool_fallback
         self.requests: List[ModelRequest] = []
         self._cursor = 0
 
@@ -129,12 +136,21 @@ class FakeProvider(BaseProvider):
         return ScriptedTurn.model_validate(spec)
 
     async def generate(self, request: ModelRequest) -> ModelResponse:
-        turn = self._next_turn(request)
+        caps = self.get_capabilities(request.model)
+        use_text_tools = should_use_text_tool_fallback(caps, request.tools, enabled=self.text_tool_fallback)
+        effective_req = (
+            rewrite_request_for_text_tools(request, supports_system_prompt=(caps.supports_system_prompt is not False))
+            if use_text_tools
+            else request
+        )
+        turn = self._next_turn(effective_req)
         if turn.error is not None:
             raise turn.build_exception()
 
         text = "".join(turn.text_chunks) if turn.text_chunks else turn.text
         calls = [_coerce_tool_call(tc, i) for i, tc in enumerate(turn.tool_calls)]
+        if use_text_tools and not calls and text:
+            text, calls = parse_text_tool_calls(text)
         finish = turn.finish_reason or ("tool_calls" if calls else "stop")
         return ModelResponse(
             content=text,
@@ -146,16 +162,30 @@ class FakeProvider(BaseProvider):
         )
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelEvent]:
-        turn = self._next_turn(request)
+        caps = self.get_capabilities(request.model)
+        use_text_tools = should_use_text_tool_fallback(caps, request.tools, enabled=self.text_tool_fallback)
+        effective_req = (
+            rewrite_request_for_text_tools(request, supports_system_prompt=(caps.supports_system_prompt is not False))
+            if use_text_tools
+            else request
+        )
+        turn = self._next_turn(effective_req)
         if turn.error is not None:
             raise turn.build_exception()
 
         chunks = turn.text_chunks if turn.text_chunks else ([turn.text] if turn.text else [])
-        for chunk in chunks:
-            if chunk:
-                yield ModelEvent(event_type="text_delta", text_delta=chunk)
-
         calls = [_coerce_tool_call(tc, i) for i, tc in enumerate(turn.tool_calls)]
+
+        if use_text_tools and not calls:
+            raw_text = "".join(chunks)
+            clean_text, calls = parse_text_tool_calls(raw_text)
+            if clean_text:
+                yield ModelEvent(event_type="text_delta", text_delta=clean_text)
+        else:
+            for chunk in chunks:
+                if chunk:
+                    yield ModelEvent(event_type="text_delta", text_delta=chunk)
+
         for tc in calls:
             yield ModelEvent(event_type="tool_call_delta", tool_call=tc)
 

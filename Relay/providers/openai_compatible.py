@@ -19,6 +19,11 @@ from Relay.providers.base import (
     UsageInfo,
 )
 from Relay.providers.capabilities import CapabilityRegistry
+from Relay.providers.text_tool_protocol import (
+    parse_text_tool_calls,
+    rewrite_request_for_text_tools,
+    should_use_text_tool_fallback,
+)
 from Relay.utils.errors import AuthenticationError, RateLimitError, NetworkTimeoutError, RelayError
 
 
@@ -67,10 +72,12 @@ class OpenAICompatibleProvider(BaseProvider):
         api_key: Optional[str] = None,
         default_headers: Optional[Dict[str, str]] = None,
         timeout: float = 60.0,
+        text_tool_fallback: bool = True,
     ):
         super().__init__(name=name, base_url=base_url, api_key=api_key, timeout=timeout)
         self.default_headers = default_headers or {}
         self.capabilities_registry = CapabilityRegistry()
+        self.text_tool_fallback = text_tool_fallback
         self._client: Optional[AsyncOpenAI] = None
 
     def _get_client(self) -> AsyncOpenAI:
@@ -95,9 +102,29 @@ class OpenAICompatibleProvider(BaseProvider):
             except Exception:
                 pass
 
-    def _convert_messages(self, messages: List[ModelMessage]) -> List[Dict[str, Any]]:
+    def _convert_messages(
+        self,
+        messages: List[ModelMessage],
+        supports_system_prompt: bool = True,
+    ) -> List[Dict[str, Any]]:
+        normalized_msgs = list(messages)
+        if not supports_system_prompt:
+            sys_parts = [m.content for m in normalized_msgs if m.role == "system" and m.content]
+            non_sys = [m for m in normalized_msgs if m.role != "system"]
+            if sys_parts:
+                sys_blob = "\n\n".join(sys_parts)
+                first_user = next((i for i, m in enumerate(non_sys) if m.role == "user"), None)
+                if first_user is not None:
+                    orig = non_sys[first_user]
+                    non_sys[first_user] = orig.model_copy(
+                        update={"content": f"{sys_blob}\n\n{orig.content}".strip()}
+                    )
+                else:
+                    non_sys.insert(0, ModelMessage(role="user", content=sys_blob))
+            normalized_msgs = non_sys
+
         payload = []
-        for m in messages:
+        for m in normalized_msgs:
             msg_dict: Dict[str, Any] = {"role": m.role, "content": m.content}
             if m.role == "tool" and m.tool_call_id:
                 msg_dict["tool_call_id"] = m.tool_call_id
@@ -116,6 +143,21 @@ class OpenAICompatibleProvider(BaseProvider):
             payload.append(msg_dict)
         return payload
 
+    def _prepare_text_tool_request(self, request: ModelRequest) -> tuple[ModelRequest, bool]:
+        caps = self.get_capabilities(request.model)
+        use_fallback = should_use_text_tool_fallback(
+            caps,
+            request.tools,
+            enabled=getattr(self, "text_tool_fallback", True),
+        )
+        if not use_fallback:
+            return request, False
+        rewritten = rewrite_request_for_text_tools(
+            request,
+            supports_system_prompt=(caps.supports_system_prompt is not False),
+        )
+        return rewritten, True
+
     def _convert_tools(self, tools: Optional[List[Any]]) -> Optional[List[Dict[str, Any]]]:
         if not tools:
             return None
@@ -133,7 +175,11 @@ class OpenAICompatibleProvider(BaseProvider):
         ]
 
     def _build_chat_kwargs(self, request: ModelRequest, stream: bool = False) -> Dict[str, Any]:
-        messages = self._convert_messages(request.messages)
+        caps = self.get_capabilities(request.model)
+        messages = self._convert_messages(
+            request.messages,
+            supports_system_prompt=(caps.supports_system_prompt is not False),
+        )
         tools = self._convert_tools(request.tools)
 
         kwargs: Dict[str, Any] = {
@@ -154,7 +200,8 @@ class OpenAICompatibleProvider(BaseProvider):
 
     async def generate(self, request: ModelRequest) -> ModelResponse:
         client = self._get_client()
-        kwargs = self._build_chat_kwargs(request, stream=False)
+        eff_req, use_text_tools = self._prepare_text_tool_request(request)
+        kwargs = self._build_chat_kwargs(eff_req, stream=False)
 
         try:
             res = await client.chat.completions.create(**kwargs)
@@ -175,6 +222,9 @@ class OpenAICompatibleProvider(BaseProvider):
                     )
                 )
 
+        if use_text_tools and not tool_calls and content:
+            content, tool_calls = parse_text_tool_calls(content)
+
         usage = None
         if getattr(res, "usage", None):
             usage = _parse_openai_usage(res.usage)
@@ -182,7 +232,7 @@ class OpenAICompatibleProvider(BaseProvider):
         return ModelResponse(
             content=content,
             tool_calls=tool_calls,
-            finish_reason=choice.finish_reason or "stop",
+            finish_reason=("tool_calls" if (use_text_tools and tool_calls) else (choice.finish_reason or "stop")),
             usage=usage,
             model=request.model,
             provider=self.name,
@@ -190,7 +240,8 @@ class OpenAICompatibleProvider(BaseProvider):
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelEvent]:
         client = self._get_client()
-        kwargs = self._build_chat_kwargs(request, stream=True)
+        eff_req, use_text_tools = self._prepare_text_tool_request(request)
+        kwargs = self._build_chat_kwargs(eff_req, stream=True)
 
         try:
             stream = await client.chat.completions.create(**kwargs)
@@ -199,6 +250,7 @@ class OpenAICompatibleProvider(BaseProvider):
 
         # Buffers for accumulating streaming tool call arguments
         accumulated_tools: Dict[int, Dict[str, str]] = {}
+        accumulated_text: List[str] = []
         finish_reason = "stop"
         latest_usage: Optional[UsageInfo] = None
 
@@ -221,7 +273,10 @@ class OpenAICompatibleProvider(BaseProvider):
 
                 delta = choice.delta
                 if delta.content:
-                    yield ModelEvent(event_type="text_delta", text_delta=delta.content)
+                    if use_text_tools:
+                        accumulated_text.append(delta.content)
+                    else:
+                        yield ModelEvent(event_type="text_delta", text_delta=delta.content)
 
                 if delta.tool_calls:
                     for tc_delta in delta.tool_calls:
@@ -244,7 +299,16 @@ class OpenAICompatibleProvider(BaseProvider):
             if hasattr(stream, "close"):
                 await stream.close()
 
-        # Emit assembled tool calls
+        if use_text_tools:
+            clean_text, parsed_calls = parse_text_tool_calls("".join(accumulated_text))
+            if clean_text:
+                yield ModelEvent(event_type="text_delta", text_delta=clean_text)
+            for tc in parsed_calls:
+                yield ModelEvent(event_type="tool_call_delta", tool_call=tc)
+            if parsed_calls and finish_reason == "stop":
+                finish_reason = "tool_calls"
+
+        # Emit assembled native tool calls
         for idx in sorted(accumulated_tools.keys()):
             tool_data = accumulated_tools[idx]
             yield ModelEvent(
@@ -317,10 +381,20 @@ class OpenAICompatibleProvider(BaseProvider):
 
     def _handle_api_error(self, e: Exception) -> None:
         err_msg = str(e).lower()
+        details: Dict[str, Any] = {}
+        resp = getattr(e, "response", None)
+        headers = getattr(resp, "headers", None) if resp is not None else None
+        if headers:
+            ra = headers.get("retry-after") or headers.get("Retry-After")
+            if ra is not None:
+                try:
+                    details["retry_after"] = float(ra)
+                except ValueError:
+                    pass
         if "auth" in err_msg or "unauthorized" in err_msg or "api key" in err_msg or "401" in err_msg:
             raise AuthenticationError(f"Authentication failed for {self.name}: {e}")
         if "rate limit" in err_msg or "429" in err_msg:
-            raise RateLimitError(f"Rate limit exceeded for {self.name}: {e}")
+            raise RateLimitError(f"Rate limit exceeded for {self.name}: {e}", details=details)
         if "timeout" in err_msg:
             raise NetworkTimeoutError(f"Network timeout contacting {self.name}: {e}")
         raise RelayError(f"Error calling {self.name} provider: {e}")

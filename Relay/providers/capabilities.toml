@@ -1,0 +1,260 @@
+# Bundled default model and provider capabilities for Relay.
+# Unknown capabilities stay omitted so tri-state resolution marks them "unknown".
+# User config.toml overrides under [capabilities."<model>"] or
+# [providers.<name>.options.model_capabilities] take precedence over this file.
+
+[providers.openai]
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = false
+supports_prompt_caching = true
+supports_prompt_caching_explicit = false
+
+[providers.anthropic]
+tool_calling = true
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = true
+supports_prompt_caching = true
+supports_prompt_caching_explicit = true
+
+[providers.groq]
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = false
+supports_prompt_caching = true
+supports_prompt_caching_explicit = false
+
+[providers.gemini]
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = false
+supports_prompt_caching = true
+supports_prompt_caching_explicit = false
+
+[providers.openrouter]
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = false
+
+[providers.ollama]
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = false
+supports_prompt_caching = true
+supports_prompt_caching_explicit = false
+
+[models."llama-3.3-70b-versatile"]
+tool_calling = true
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = false
+vision = false
+parallel_tool_calls = true
+max_context_tokens = 128000
+max_output_tokens = 32768
+structured_output = true
+reasoning_controls = false
+
+[models."llama-3.1-8b-instant"]
+tool_calling = true
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = false
+vision = false
+parallel_tool_calls = true
+max_context_tokens = 128000
+max_output_tokens = 8192
+structured_output = true
+reasoning_controls = false
+
+[models."mixtral-8x7b-32768"]
+tool_calling = true
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = false
+vision = false
+parallel_tool_calls = false
+max_context_tokens = 32768
+max_output_tokens = 32768
+reasoning_controls = false
+
+[models."gpt-4o"]
+tool_calling = true
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = false
+vision = true
+structured_output = true
+parallel_tool_calls = true
+max_context_tokens = 128000
+max_output_tokens = 16384
+reasoning_controls = false
+
+[models."gpt-4o-mini"]
+tool_calling = true
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = false
+vision = true
+structured_output = true
+parallel_tool_calls = true
+max_context_tokens = 128000
+max_output_tokens = 16384
+reasoning_controls = false
+
+[models."o1"]
+tool_calling = true
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = false
+requires_strict_alternation = false
+vision = true
+structured_output = true
+max_context_tokens = 200000
+max_output_tokens = 100000
+reasoning_controls = true
+
+[models."o3-mini"]
+tool_calling = true
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = false
+vision = false
+structured_output = true
+max_context_tokens = 200000
+max_output_tokens = 100000
+reasoning_controls = true
+
+[models."claude-3-5-sonnet-20241022"]
+tool_calling = true
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = true
+vision = true
+parallel_tool_calls = true
+max_context_tokens = 200000
+max_output_tokens = 8192
+supports_prompt_caching = true
+supports_prompt_caching_explicit = true
+
+[models."claude-3-5-haiku-20241022"]
+tool_calling = true
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = true
+vision = true
+parallel_tool_calls = true
+max_context_tokens = 200000
+max_output_tokens = 8192
+supports_prompt_caching = true
+supports_prompt_caching_explicit = true
+
+[models."claude-3-opus-20240229"]
+tool_calling = true
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = true
+vision = true
+max_context_tokens = 200000
+max_output_tokens = 4096
+supports_prompt_caching = true
+supports_prompt_caching_explicit = true
+
+[models."gemini-1.5-pro"]
+tool_calling = true
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = false
+vision = true
+structured_output = true
+max_context_tokens = 2000000
+max_output_tokens = 8192
+
+[models."gemini-1.5-flash"]
+tool_calling = true
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = false
+vision = true
+structured_output = true
+max_context_tokens = 1000000
+max_output_tokens = 8192
+
+[models."gemini-2.0-flash"]
+tool_calling = true
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = false
+vision = true
+structured_output = true
+max_context_tokens = 1000000
+max_output_tokens = 8192
+
+[models."qwen2.5-coder"]
+tool_calling = true
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = false
+vision = false
+max_context_tokens = 32768
+max_output_tokens = 8192
+
+[models."llama3.1"]
+tool_calling = true
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = false
+vision = false
+max_context_tokens = 128000
+max_output_tokens = 8192
+
+[models."deepseek-coder-v2"]
+tool_calling = true
+streaming = true
+supports_streaming_tool_calls = true
+supports_system_prompt = true
+requires_strict_alternation = false
+vision = false
+max_context_tokens = 64000
+max_output_tokens = 8192
+
+[models."gemma2"]
+tool_calling = false
+streaming = true
+supports_streaming_tool_calls = false
+supports_system_prompt = true
+requires_strict_alternation = true
+vision = false
+max_context_tokens = 8192
+max_output_tokens = 4096
+
+[models."phi3"]
+tool_calling = false
+streaming = true
+supports_streaming_tool_calls = false
+supports_system_prompt = true
+requires_strict_alternation = false
+vision = false
+max_context_tokens = 4096
+max_output_tokens = 2048

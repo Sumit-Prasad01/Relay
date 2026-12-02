@@ -235,15 +235,17 @@ The runtime enforces deterministic guardrails configured via `StopConditionEvalu
 2. **Tool Call Limit**: Restricts cumulative tool calls per user turn (`max_tool_calls`, default: `100`).
 3. **Timeout Limit**: Wall-clock timeout (`task_timeout_seconds`, default: `1800` seconds) terminating unresponsive operations.
 4. **Token Budget Limit**: Monitors prompt and completion tokens against `max_context_tokens` (default: **`128,000`** / 128k).
-5. **Repetitive Tool-Loop Breaker & Read Cache**: Deduplicates identical batch calls, caches unchanged read-only calls per turn, skips repeated failed/rejected calls, and halts cleanly (`repetitive_tool_loop`) after 2 consecutive all-duplicate iterations.
+5. **Repetitive Tool-Loop Breaker, Parallel Read Batching & Read Cache**: Deduplicates identical batch calls, executes independent read-only tool batches concurrently via `asyncio.gather` (bounded by `max_parallel_tools`, preserving exact call order while keeping approvals/mutations sequential), caches unchanged read-only calls per turn, and halts cleanly (`repetitive_tool_loop`) after 2 consecutive all-duplicate iterations.
 6. **Cancellation Signal**: `asyncio.Event` / `KeyboardInterrupt` enabling safe cancellation (`state.is_cancelled`).
 
 ### 4.2 Error Classification, Validation & Self-Correction
 
 The `ErrorClassifier` and `AgentLoop` handle runtime failures cleanly:
-- **Rate Limit (`429`) / Server Overload (`503`, `529`)**: Triggers `RetryPolicy` with exponential backoff and jitter (`base_delay=1.0s`, `backoff_factor=2.0`, `max_retries=3`).
-- **Provider Tool-Use Failures (`tool_use_failed`, `not in request.tools`)**: Triggers bounded self-correction (up to `3` attempts per turn), supplying exact JSON escaping hints and valid registered tool names back to the model instead of crashing.
-- **Malformed Local Tool JSON (`parse_arguments_strict`)**: Caught prior to dispatch, logged as `invalid_arguments`, and returned to the model without executing partial payloads.
+- **Rate Limit (`429`) / Server Overload (`503`, `529`) & Stream Drops**: `RetryPolicy` enforces exponential backoff, honors HTTP `Retry-After` headers, discards any partially streamed `tool_call_delta` buffer before retry, and optionally fails over to `[agent] fallback_provider`/`fallback_model`.
+- **Provider Tool-Use Failures (`tool_use_failed`, `not in request.tools`) & Length Cutoffs**: Bounded self-correction (up to `3` attempts) replaces active correction prompts cleanly; `finish_reason="length"` with incomplete tool JSON is never executed and prompts smaller targeted edits (with optional `max_output_tokens_bump`).
+- **Malformed Local Tool JSON (`parse_arguments_strict` / `parse_arguments_with_repair`)**: Attempts one conservative non-semantic repair (`json_repair.py`: code fences, raw newlines, trailing commas, unmatched closed brackets) before failing; logs `json_repaired` events and never invents truncated file bodies.
+- **Capability-Driven Context Limit & Text-Tool Fallback**: `AgentLoop` bounds compaction and stop limits by `min(max_context_tokens, model.max_context_tokens)` via `capabilities.toml` + user `[capabilities]` overrides, while models marked `tool_calling = false` automatically run fenced `tool_call` protocol translation inside the adapter layer.
+- **Test-and-Repair Bounds**: `TestAndRepairWorkflow` defaults to `max_repair_count = 2` and passes only the latest failure output reduced via `reduce_test_output`.
 - **Context Length Exceeded**: Triggers `Compactor` / `ContextBuilder.fit_messages` trimming while preserving `assistant.tool_calls` ↔ `tool` message pairing.
 - **Authentication Failure (`401`, `403`)**: Non-retryable; immediately surfaces clear instructions to re-enter credentials (`relay provider add <name>` or `/model`).
 

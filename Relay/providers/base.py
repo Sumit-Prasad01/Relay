@@ -34,6 +34,18 @@ class ToolCall(BaseModel):
             raise ValueError(f"Expected JSON object for tool arguments, got {type(parsed).__name__}.")
         return parsed
 
+    def parse_arguments_with_repair(self) -> tuple[Dict[str, Any], List[str]]:
+        """Parse arguments strictly first; on failure apply one conservative non-semantic JSON repair."""
+        try:
+            return self.parse_arguments_strict(), []
+        except ValueError as orig_err:
+            from Relay.providers.json_repair import conservative_repair_json_arguments
+
+            repaired, steps = conservative_repair_json_arguments(self.arguments)
+            if repaired is not None:
+                return repaired, steps
+            raise orig_err
+
 
 class ToolDefinition(BaseModel):
     name: str
@@ -97,6 +109,9 @@ CAPABILITY_FEATURES = (
     "structured_output",
     "parallel_tool_calls",
     "reasoning_controls",
+    "supports_streaming_tool_calls",
+    "supports_system_prompt",
+    "requires_strict_alternation",
     "supports_prompt_caching",
     "supports_prompt_caching_explicit",
 )
@@ -122,6 +137,9 @@ class ModelCapabilities(BaseModel):
     max_context_tokens: Optional[int] = None
     max_output_tokens: Optional[int] = None
     reasoning_controls: Optional[bool] = None
+    supports_streaming_tool_calls: Optional[bool] = None
+    supports_system_prompt: Optional[bool] = None
+    requires_strict_alternation: Optional[bool] = None
     supports_prompt_caching: Optional[bool] = None
     supports_prompt_caching_explicit: Optional[bool] = None
     source: str = "unknown"
