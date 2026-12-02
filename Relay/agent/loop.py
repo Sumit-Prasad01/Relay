@@ -12,22 +12,26 @@ from Relay.agent.messages import (
     serialize_for_storage,
     tool_result_message,
     user_message,
+    validate_and_repair_history,
 )
 from Relay.agent.retries import RetryPolicy
 from Relay.agent.state import AgentState
 from Relay.agent.stop_conditions import StopConditionEvaluator
-from Relay.config.schemas import RootConfig, ToolLimitsConfig
+from Relay.config.schemas import ElisionConfig, RootConfig, ToolLimitsConfig
 from Relay.context.builder import ContextBuilder
+from Relay.context.compaction import CompactionResult, ContextCompactor
 from Relay.context.elision import ElisionState
 from Relay.context.project import ProjectDiscovery
 from Relay.context.tokenizer import TokenEstimator
 from Relay.providers.base import LLMProvider, ModelRequest, ToolCall, UsageInfo
+from Relay.providers.factory import create_provider
 from Relay.security.injection import detect_prompt_injection, is_untrusted_source
 from Relay.security.snapshots import SnapshotManager
 from Relay.storage.event_store import EventStore
 from Relay.storage.session_store import SessionStore
 from Relay.tools.output_limits import looks_like_test_command
 from Relay.tools.registry import ToolRegistry
+from Relay.utils.errors import ContextOverflowError
 from Relay.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -49,6 +53,7 @@ class ToolExecutionContext:
     post_edit_syntax_check: bool = True
     permission_mode: str = "ask"
     todos: Optional[List[Dict[str, str]]] = None
+    turn_number: int = 0
 
 
 class AgentLoop:
@@ -121,10 +126,12 @@ class AgentLoop:
             post_edit_syntax_check=self.config.tools.post_edit_syntax_check,
             permission_mode=perm_mode,
             todos=state.todos,
+            turn_number=state.turn_count,
         )
 
         # 2. Agent cycle
         tool_validation_retries = 0
+        overflow_retries = 0
         read_only_tools = {
             "list_files",
             "find_files",
@@ -175,7 +182,168 @@ class AgentLoop:
                 "summary_text": text,
             }
 
+        def _is_context_length_error(err: Exception, err_lower: str) -> bool:
+            if isinstance(err, ContextOverflowError):
+                return True
+            markers = (
+                "context_length_exceeded",
+                "maximum context length",
+                "prompt is too long",
+                "context window",
+                "too many tokens",
+                "reduce the length",
+                "request too large",
+                "tokens exceed",
+            )
+            return any(m in err_lower for m in markers)
+
+        def _find_compacted_up_to_sequence(recent_kept: List[object]) -> Optional[int]:
+            raw_rows = self.session_store.get_messages(state.session_id)
+            if not raw_rows:
+                return None
+            row_idx = len(raw_rows) - 1
+            for msg in reversed(recent_kept):
+                content = getattr(msg, "content", "") or ""
+                if content.startswith(
+                    ("Your previous tool call failed JSON argument parsing", "Tool selection error:")
+                ):
+                    continue
+                if row_idx >= 0 and getattr(msg, "role", None) == raw_rows[row_idx]["role"]:
+                    row_idx -= 1
+            if row_idx >= 0:
+                return int(raw_rows[row_idx]["sequence"])
+            return None
+
+        async def _perform_compaction(emergency: bool = False) -> Optional[AgentEvent]:
+            nonlocal elision_state
+            comp_cfg = self.config.context.compaction
+            max_ctx = self.config.agent.max_context_tokens
+            before_len = len(state.messages)
+            before_tokens = TokenEstimator.estimate_messages(state.messages)
+
+            if emergency:
+                target_budget = min(
+                    max(400, int(max_ctx * comp_cfg.hard_threshold)),
+                    max(400, before_tokens // 2),
+                )
+                comp_res: CompactionResult = ContextCompactor.aggressive_truncate(
+                    state.messages,
+                    max_tokens=target_budget,
+                    keep_recent_messages=comp_cfg.keep_recent_messages,
+                    todos=state.todos,
+                    changed_files=state.changed_files,
+                )
+            else:
+                comp_provider: Optional[LLMProvider] = None
+                comp_model: Optional[str] = None
+                created_ephemeral_provider = False
+                try:
+                    target_provider_name = comp_cfg.provider or state.provider_name
+                    p_cfg = self.config.providers.get(target_provider_name)
+                    if comp_cfg.model:
+                        comp_model = comp_cfg.model
+                    elif comp_cfg.provider and p_cfg and p_cfg.model:
+                        comp_model = p_cfg.model
+                    else:
+                        comp_model = state.model_name
+
+                    if comp_cfg.provider and comp_cfg.provider != state.provider_name:
+                        comp_provider = create_provider(name=comp_cfg.provider, config=p_cfg)
+                        created_ephemeral_provider = True
+                    elif not is_replay and (
+                        getattr(self.provider, "name", "") != "fake" or comp_cfg.provider or comp_cfg.model
+                    ):
+                        comp_provider = self.provider
+
+                    comp_res = await ContextCompactor.compact_with_model(
+                        state.messages,
+                        provider=comp_provider,
+                        model=comp_model,
+                        compaction_config=comp_cfg,
+                        elision_config=self.config.context.elision,
+                        todos=state.todos,
+                        changed_files=state.changed_files,
+                        max_context_tokens=max_ctx,
+                    )
+                finally:
+                    if created_ephemeral_provider and comp_provider is not None and hasattr(comp_provider, "aclose"):
+                        await comp_provider.aclose()
+
+            if comp_res.mode == "noop" or len(comp_res.messages) > before_len:
+                return None
+
+            after_tokens = TokenEstimator.estimate_messages(comp_res.messages)
+            if comp_res.messages == state.messages and after_tokens >= before_tokens:
+                return None
+
+            state.messages = comp_res.messages
+            state.last_compaction_iteration = state.iteration_count
+            state.context_tokens = after_tokens
+            elision_state = ElisionState()
+
+            recent_kept = (
+                comp_res.messages[-comp_res.kept_recent_count:]
+                if comp_res.kept_recent_count > 0
+                else []
+            )
+            compacted_seq = _find_compacted_up_to_sequence(recent_kept)
+            payload = {
+                "mode": comp_res.mode,
+                "summary": comp_res.summary_text,
+                "first_user_goal": comp_res.first_user_goal,
+                "compacted_up_to_sequence": compacted_seq,
+                "kept_recent_count": comp_res.kept_recent_count,
+                "messages_before": before_len,
+                "messages_after": len(comp_res.messages),
+                "estimated_tokens_before": before_tokens,
+                "estimated_tokens_after": after_tokens,
+                "iteration": state.iteration_count,
+                "emergency": emergency,
+                "error": comp_res.error,
+            }
+            self.event_store.record_event(
+                event_type="compaction",
+                payload=payload,
+                session_id=state.session_id,
+            )
+            return AgentEvent(
+                event_type="compaction",
+                session_id=state.session_id,
+                turn=state.turn_count,
+                message=(
+                    f"Compacted conversation ({before_len} -> {len(comp_res.messages)} messages, "
+                    f"mode={comp_res.mode})"
+                ),
+                metadata=payload,
+            )
+
         while True:
+            comp_cfg = self.config.context.compaction
+            max_ctx = self.config.agent.max_context_tokens
+            current_ctx_tokens = ContextCompactor.effective_context_tokens(
+                state.context_tokens, state.messages
+            )
+            pressure_tier = ContextCompactor.threshold_tier(current_ctx_tokens, max_ctx, comp_cfg)
+
+            if (
+                pressure_tier == "hard"
+                and not is_replay
+                and ContextCompactor.can_compact(
+                    state.iteration_count,
+                    state.last_compaction_iteration,
+                    comp_cfg,
+                )
+            ):
+                comp_event = await _perform_compaction(emergency=False)
+                if comp_event is not None:
+                    yield comp_event
+                    current_ctx_tokens = ContextCompactor.effective_context_tokens(
+                        state.context_tokens, state.messages
+                    )
+                    pressure_tier = ContextCompactor.threshold_tier(
+                        current_ctx_tokens, max_ctx, comp_cfg
+                    )
+
             elapsed = time.time() - turn_start_time
             stop_check = StopConditionEvaluator.evaluate(
                 state=state,
@@ -212,12 +380,31 @@ class AgentLoop:
                 changed_files=state.changed_files,
                 extra_blocks=[retrieved_block] if retrieved_block else None,
             )
+            soft_elision_cfg: Optional[ElisionConfig] = None
+            force_soft_elision = False
+            if pressure_tier in ("soft", "hard") and self.config.context.elision.enabled:
+                soft_elision_cfg = ElisionConfig(
+                    enabled=True,
+                    keep_recent_messages=min(
+                        self.config.context.elision.keep_recent_messages,
+                        comp_cfg.soft_keep_recent_messages,
+                    ),
+                    elide_min_chars=min(
+                        self.config.context.elision.elide_min_chars,
+                        comp_cfg.soft_elide_min_chars,
+                    ),
+                    elide_batch_size=1,
+                )
+                force_soft_elision = True
             fitted_messages = self.context_builder.fit_messages(
                 system_prompt,
                 state.messages,
                 elision_state=elision_state,
+                force_elision=force_soft_elision,
                 volatile_context=volatile_context,
+                elision_config=soft_elision_cfg,
             )
+            fitted_messages, _ = validate_and_repair_history(fitted_messages, strict=False)
             elided_count = getattr(self.context_builder, "last_elided_count", 0)
             tool_schemas = self.tool_registry.get_schemas()
 
@@ -318,6 +505,20 @@ class AgentLoop:
                         session_id=state.session_id,
                         turn=state.turn_count,
                         message=retry_msg,
+                    )
+                    state.iteration_count += 1
+                    continue
+
+                if _is_context_length_error(e, err_lower) and overflow_retries < 2:
+                    overflow_retries += 1
+                    comp_event = await _perform_compaction(emergency=True)
+                    if comp_event is not None:
+                        yield comp_event
+                    yield AgentEvent(
+                        event_type="retry_attempt",
+                        session_id=state.session_id,
+                        turn=state.turn_count,
+                        message=f"Context length exceeded; ran emergency truncation and retrying ({overflow_retries}/2)",
                     )
                     state.iteration_count += 1
                     continue
@@ -649,6 +850,22 @@ class AgentLoop:
                 )
 
                 # Execute with permission and error containment
+                if (
+                    tc.name in mutating_tools
+                    and self.config.workspace.git_safety_ref
+                    and not state.git_safety_ref
+                ):
+                    from Relay.security.snapshots import create_git_safety_ref
+
+                    ref = create_git_safety_ref(state.workspace_root, state.session_id)
+                    if ref:
+                        state.git_safety_ref = ref
+                        self.event_store.record_event(
+                            event_type="git_safety_ref_created",
+                            payload={"ref": ref},
+                            session_id=state.session_id,
+                        )
+
                 tool_result = self.tool_registry.execute(
                     name=tc.name,
                     arguments=args,
@@ -680,6 +897,14 @@ class AgentLoop:
                         elision_state.instructed_call_ids.add(call_id)
                     elif tool_result.error in ("user_denied", "permission_denied"):
                         elision_state.denied_call_ids.add(call_id)
+                        state.denied_actions.append(
+                            {
+                                "tool": tc.name,
+                                "error": str(tool_result.error),
+                                "target": str(args.get("command") or args.get("path") or ""),
+                                "reason": tool_result.content,
+                            }
+                        )
                     elif tool_result.error in ("invalid_arguments", "tool_not_found"):
                         elision_state.invalid_call_ids.add(call_id)
                     else:

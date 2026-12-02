@@ -25,8 +25,11 @@ class AgentState:
     context_tokens: int = 0
     turn_spend_tokens: int = 0
     changed_files: List[str] = field(default_factory=list)
+    denied_actions: List[Dict[str, str]] = field(default_factory=list)
+    git_safety_ref: Optional[str] = None
     read_file_hashes: Dict[str, str] = field(default_factory=dict)
     todos: List[Dict[str, str]] = field(default_factory=list)
+    last_compaction_iteration: Optional[int] = None
     is_cancelled: bool = False
     is_finished: bool = False
     finish_reason: Optional[str] = None
@@ -100,7 +103,10 @@ class AgentState:
             "context_tokens": self.context_tokens,
             "turn_spend_tokens": self.turn_spend_tokens,
             "changed_files": list(self.changed_files),
+            "denied_actions": [dict(d) for d in self.denied_actions],
+            "git_safety_ref": self.git_safety_ref,
             "todos": [dict(t) for t in self.todos],
+            "last_compaction_iteration": self.last_compaction_iteration,
             "is_cancelled": self.is_cancelled,
             "is_finished": self.is_finished,
             "finish_reason": self.finish_reason,

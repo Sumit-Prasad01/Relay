@@ -382,12 +382,12 @@ For any model, Relay dynamically calculates token allocations using explicit **c
 - **System Instructions & Tool Definitions**: Fixed baseline (~2,500 tokens).
 - **Project Discovery & `AGENTS.md`**: Capped at `min(4% of window, 4,000 tokens)` (configurable via `[context] discovery_max_pct` / `discovery_max_tokens`); oversized `AGENTS.md` files are truncated cleanly with a note.
 - **Retrieved Code Snippets**: Capped at `min(8% of window, 8,000 tokens)` (configurable via `[context] retrieval_max_pct` / `retrieval_max_tokens`), quality-gated by minimum relevance score (`retrieval_min_score`), range-deduplicated, AST-summarized for large matches, and injected only on the **first iteration** of each user prompt (`auto_retrieval = "first_iteration"`).
-- **Conversation Transcript**: Dynamically managed; triggers compaction at **85%** capacity.
+- **Conversation Transcript**: Managed with two-tier thresholds based on latest `context_tokens`: **60%** soft threshold triggers aggressive non-LLM elision, and **75%** hard threshold triggers structured compaction (enforcing `min_gap_iterations = 5` and bounded middle-segment input, with optional `[context.compaction]` dedicated provider/model and pairing-safe non-LLM fallback).
 - **Completion Output Reserve**: Preserves 15% of the model's max output limit for generation.
 
 ### 7.2 Structured Compaction Handoff
 
-When compaction triggers, history is summarized into a standardized schema:
+When compaction triggers, prior summaries are folded (never nested) alongside the middle transcript into a standardized schema persisted to SQLite events so `/sessions` resume restores `[system, summary, trailing messages]` without replaying full history while `/export` retains the full transcript:
 ```markdown
 <summary>
 ## Goal
@@ -598,8 +598,10 @@ sequenceDiagram
 | :--- | :--- | :--- | :--- |
 | **Agent Runtime** | Custom Python Async Turn Loop | Heavy agent frameworks (CrewAI, AutoGen) | Total transparency over message serialization, zero unwanted abstractions, direct control over stop conditions and streaming. |
 | **Workflow Engine**| LangGraph | Custom DAG runner | Standardized checkpointing, cyclic multi-agent graph flows, and robust state serialization. |
-| **Persistence** | SQLite with WAL Mode | Flat JSONL files / Postgres | ACID compliance, zero external server dependencies, immediate indexed query performance, foreign key integrity. |
+| **Persistence** | SQLite with WAL Mode | Flat JSONL files / Postgres | ACID compliance, zero external server dependencies, immediate indexed query performance, foreign key integrity, turn-level `/undo`, `/rewind`, and crash-safe resume (`validate_and_repair_history`). |
 | **Secret Storage** | OS Keyring (`keyring` lib) | Plaintext `.env` files | High security standard across Windows Credential Locker, macOS Keychain, and Linux SecretService. |
+| **Snapshots & Undo** | Content-addressed `.relay/snapshots/` blobs + `file_changes` | In-memory only diffs | Byte-for-byte CRLF/LF rollback, newly-created file deletion on undo, conflict detection via `after_hash`, optional `refs/relay/<session>/start` git safety ref. |
+| **Headless / CI Mode** | `relay ask --output-format json\|stream-json` + `--allow`/`--deny` | TTY-only prompts | Non-TTY auto-denies unapproved actions without hanging; deterministic exit codes (`0`, `1`, `2`, `3`, `130`). |
 | **Context Retrieval**| Tree-sitter AST + BM25 | External Vector DB (Chroma, Pinecone) | Lightweight, instantaneous startup, zero API embedding costs, exact symbol matches for codebases. |
 | **Tool Execution** | In-process Registry + OS Sandbox | Container-only (Docker) | Instant execution without Docker overhead, while providing container modes when explicitly requested. |
 

@@ -95,12 +95,24 @@ relay provider test <provider>
 # Generate .relay/ and AGENTS.md template
 relay init
 
-# Autonomous single-shot execution
+# Autonomous single-shot execution (supports CI / headless flags)
 relay ask "Find all unused imports in the codebase and remove them"
+relay ask --permission-mode ask --allow "pytest *" --output-format json "Run test suite"
+relay ask --output-format stream-json "Audit codebase"
+
+# Revert the latest turn's changes for a session (also available interactively as /undo and /rewind <n>)
+relay undo --session <SESSION_ID>
 
 # Read-only analysis and planning
 relay plan "Refactor session database queries"
 ```
+
+#### Headless `relay ask` Exit Codes
+- `0`: Completed successfully
+- `1`: Runtime or provider error
+- `2`: Stopped by safety limit (`max_iterations`, `max_tool_calls`, `task_timeout`, token limit, loop detector)
+- `3`: Permission denial prevented completion (or non-TTY auto-deny without a matching `--allow` rule)
+- `130`: Cancelled by user (`Ctrl+C`)
 
 ---
 
@@ -120,6 +132,20 @@ Relay resolves configuration in strict precedence order:
 - **`full-auto`**: Opt-in autonomous workflow mode scoped to the workspace; destructive commands remain gated.
 
 Default session token budget is `128,000` (`[agent].max_context_tokens` in config).
+
+### Context Compaction Tuning
+
+You can optionally route hard-threshold context compaction (`75%` default; `60%` soft elision) to a fast, lower-cost model in `config.toml`:
+```toml
+[context.compaction]
+soft_threshold = 0.60
+hard_threshold = 0.75
+min_gap_iterations = 5
+# Optional faster/cheaper compactor model:
+# provider = "groq"
+# model = "llama-3.1-8b-instant"
+```
+If omitted, Relay uses the active session provider/model, and always falls back cleanly to non-LLM truncation on compactor failure or context-length overflow.
 
 ---
 

@@ -35,6 +35,7 @@ class WorkspaceConfig(BaseModel):
     ignore_file: str = ".relayignore"
     instruction_file: str = "AGENTS.md"
     snapshot_before_write: bool = True
+    git_safety_ref: bool = False
 
 
 class TerminalConfig(BaseModel):
@@ -77,8 +78,22 @@ class ElisionConfig(BaseModel):
     elide_batch_size: int = Field(default=6, ge=1)
 
 
+class CompactionConfig(BaseModel):
+    enabled: bool = True
+    soft_threshold: float = Field(default=0.60, gt=0.0, lt=1.0)
+    hard_threshold: float = Field(default=0.75, gt=0.0, le=1.0)
+    min_gap_iterations: int = Field(default=5, ge=0, le=100)
+    soft_keep_recent_messages: int = Field(default=4, ge=0, le=50)
+    soft_elide_min_chars: int = Field(default=200, ge=20)
+    keep_recent_messages: int = Field(default=6, ge=1, le=50)
+    max_summary_tokens: int = Field(default=1500, ge=200, le=8000)
+    provider: Optional[str] = None
+    model: Optional[str] = None
+
+
 class ContextConfig(BaseModel):
     elision: ElisionConfig = Field(default_factory=ElisionConfig)
+    compaction: CompactionConfig = Field(default_factory=CompactionConfig)
     auto_retrieval: Literal["first_iteration", "off", "every_iteration"] = "first_iteration"
     discovery_max_pct: float = Field(default=0.04, gt=0.0, le=0.5)
     discovery_max_tokens: int = Field(default=4000, ge=100)

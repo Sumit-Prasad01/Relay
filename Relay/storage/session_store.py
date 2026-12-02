@@ -109,12 +109,18 @@ class SessionStore:
             )
         return msg_id
 
-    def get_messages(self, session_id: str) -> List[Dict[str, Any]]:
+    def get_messages(self, session_id: str, include_rewound: bool = False) -> List[Dict[str, Any]]:
         with self.db.transaction() as conn:
-            rows = conn.execute(
-                "SELECT * FROM messages WHERE session_id = ? ORDER BY sequence ASC",
-                (session_id,),
-            ).fetchall()
+            if include_rewound:
+                rows = conn.execute(
+                    "SELECT * FROM messages WHERE session_id = ? ORDER BY sequence ASC",
+                    (session_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM messages WHERE session_id = ? AND COALESCE(rewound, 0) = 0 ORDER BY sequence ASC",
+                    (session_id,),
+                ).fetchall()
             return [dict(r) for r in rows]
 
     def record_file_change(
@@ -124,18 +130,69 @@ class SessionStore:
         before_hash: Optional[str],
         after_hash: Optional[str],
         diff: Optional[str],
+        turn: int = 0,
     ) -> str:
         change_id = str(uuid.uuid4())
         now_utc = datetime.now(timezone.utc).isoformat()
         with self.db.transaction() as conn:
             conn.execute(
                 """
-                INSERT INTO file_changes (id, session_id, path, before_hash, after_hash, diff, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO file_changes (id, session_id, path, before_hash, after_hash, diff, turn, undone, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
                 """,
-                (change_id, session_id, path, before_hash, after_hash, diff, now_utc),
+                (change_id, session_id, path, before_hash, after_hash, diff, int(turn), now_utc),
             )
         return change_id
+
+    def get_file_changes(
+        self,
+        session_id: str,
+        include_undone: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """List recorded file modifications for a session in chronological order."""
+        with self.db.transaction() as conn:
+            if include_undone:
+                rows = conn.execute(
+                    "SELECT * FROM file_changes WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
+                    (session_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM file_changes WHERE session_id = ? AND COALESCE(undone, 0) = 0 "
+                    "ORDER BY created_at ASC, rowid ASC",
+                    (session_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_file_changes_undone(self, change_ids: List[str]) -> int:
+        """Flag reverted file_changes records as undone."""
+        if not change_ids:
+            return 0
+        placeholders = ",".join("?" for _ in change_ids)
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                f"UPDATE file_changes SET undone = 1 WHERE id IN ({placeholders})",
+                tuple(change_ids),
+            )
+            return int(cur.rowcount or 0)
+
+    def mark_messages_rewound_from_turn(self, session_id: str, target_turn: int) -> int:
+        """Flag messages belonging to turns >= target_turn as rewound in SQLite."""
+        if target_turn <= 1:
+            start_seq = 0
+        else:
+            msgs = self.get_messages(session_id, include_rewound=False)
+            user_seqs = [m["sequence"] for m in msgs if m.get("role") == "user"]
+            if len(user_seqs) < target_turn:
+                return 0
+            start_seq = int(user_seqs[target_turn - 1])
+
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE messages SET rewound = 1 WHERE session_id = ? AND sequence >= ? AND COALESCE(rewound, 0) = 0",
+                (session_id, start_seq),
+            )
+            return int(cur.rowcount or 0)
 
     def record_tool_call(
         self,

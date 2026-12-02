@@ -128,12 +128,13 @@ class ContextBuilder:
         elision_state: Optional[ElisionState] = None,
         force_elision: bool = False,
         volatile_context: Optional[str] = None,
+        elision_config: Optional[ElisionConfig] = None,
     ) -> List[ModelMessage]:
         """Apply non-mutating stale-content elision and trim messages to fit token budget."""
         elision_res = build_model_view_with_stats(
             messages,
             state=elision_state,
-            cfg=self.elision_config,
+            cfg=elision_config or self.elision_config,
             force_pass=force_elision,
         )
         self.last_elided_count = elision_res.elided_count

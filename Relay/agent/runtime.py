@@ -1,20 +1,36 @@
 """Agent runtime orchestrator managing session lifecycle, permissions, and execution (Section 7.1)."""
 
 import subprocess
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 
 from Relay.agent.events import AgentEvent
 from Relay.agent.loop import AgentLoop
-from Relay.agent.messages import deserialize_from_storage
+from Relay.agent.messages import deserialize_from_storage, validate_and_repair_history
 from Relay.agent.state import AgentState
 from Relay.app import AppContext, create_app_context
 from Relay.context.builder import ContextBuilder
 from Relay.context.tokenizer import TokenBudget
+from Relay.providers.base import ModelMessage
 from Relay.providers.factory import create_provider
 from Relay.security.permissions import PermissionManager
 from Relay.security.snapshots import SnapshotManager
 from Relay.tools.registry import create_default_registry
+
+
+@dataclass
+class UndoReport:
+    """Result or dry-run preview of an /undo or /rewind file rollback operation."""
+
+    ok: bool
+    reverted_files: List[str] = field(default_factory=list)
+    deleted_files: List[str] = field(default_factory=list)
+    conflicts: List[Dict[str, str]] = field(default_factory=list)
+    diffs: Dict[str, str] = field(default_factory=dict)
+    target_turn: Optional[int] = None
+    rewound_messages: int = 0
+    message: str = ""
 
 
 class AgentRuntime:
@@ -102,19 +118,51 @@ class AgentRuntime:
         )
 
     def resume_session(self, session_id: str) -> AgentState:
-        """Load an existing session and message history from SQLite."""
+        """Load an existing session, applying latest active compaction summary and repairing dangling tool calls."""
         session_data = self.app_context.session_store.get_session(session_id)
         if not session_data:
             raise ValueError(f"Session with ID '{session_id}' not found.")
 
         raw_messages = self.app_context.session_store.get_messages(session_id)
-        messages = [deserialize_from_storage(m) for m in raw_messages]
         todos: list[dict[str, str]] = []
+        latest_compaction: Optional[Dict[str, Any]] = None
+        git_safety_ref: Optional[str] = None
         for ev in self.app_context.event_store.list_events_for_session(session_id):
-            if ev.get("event_type") == "todo_updated":
-                payload = ev.get("payload") or {}
+            ev_type = ev.get("event_type")
+            payload = ev.get("payload") or {}
+            if ev_type == "todo_updated" and isinstance(payload.get("todos"), list):
+                todos = [dict(t) for t in payload["todos"]]
+            elif ev_type == "compaction" and payload.get("summary"):
+                latest_compaction = payload
+            elif ev_type == "rewind":
+                # Invalidate compactions/todos captured prior to a rewind boundary
+                latest_compaction = None
                 if isinstance(payload.get("todos"), list):
                     todos = [dict(t) for t in payload["todos"]]
+            elif ev_type == "git_safety_ref_created" and payload.get("ref"):
+                git_safety_ref = str(payload["ref"])
+
+        if latest_compaction is not None:
+            cut_seq = latest_compaction.get("compacted_up_to_sequence")
+            tail_rows = (
+                [m for m in raw_messages if m["sequence"] > int(cut_seq)]
+                if cut_seq is not None
+                else []
+            )
+            messages = [
+                ModelMessage(role="user", content=str(latest_compaction["summary"])),
+                *[deserialize_from_storage(m) for m in tail_rows],
+            ]
+        else:
+            messages = [deserialize_from_storage(m) for m in raw_messages]
+
+        messages, repaired = validate_and_repair_history(messages, strict=False)
+        if repaired > 0:
+            self.app_context.event_store.record_event(
+                event_type="history_repaired",
+                payload={"repaired_entries": repaired},
+                session_id=session_id,
+            )
 
         state = AgentState(
             session_id=session_id,
@@ -122,8 +170,9 @@ class AgentRuntime:
             provider_name=session_data["provider"],
             model_name=session_data["model"],
             messages=messages,
-            turn_count=len([m for m in messages if m.role == "user"]),
+            turn_count=len([m for m in raw_messages if m.get("role") == "user"]),
             todos=todos,
+            git_safety_ref=git_safety_ref,
         )
         return state
 
@@ -173,13 +222,177 @@ class AgentRuntime:
         except Exception:
             return ""
 
+    def _plan_and_apply_undo(
+        self,
+        session_id: str,
+        min_turn: Optional[int] = None,
+        force: bool = False,
+        apply: bool = True,
+    ) -> UndoReport:
+        """Preview or revert file changes for either the latest active turn or turns >= min_turn."""
+        changes = self.app_context.session_store.get_file_changes(session_id, include_undone=False)
+        if not changes:
+            return UndoReport(ok=False, message="No active file changes recorded in this session to undo.")
+
+        if min_turn is None:
+            target_turn = max(int(c.get("turn", 0)) for c in changes)
+            selected = [c for c in changes if int(c.get("turn", 0)) == target_turn]
+        else:
+            target_turn = int(min_turn)
+            selected = [c for c in changes if int(c.get("turn", 0)) >= target_turn]
+            if not selected:
+                return UndoReport(
+                    ok=True,
+                    target_turn=target_turn,
+                    message=f"No file changes recorded from turn {target_turn} onward.",
+                )
+
+        # Group changes per path in chronological order to get initial before_hash & latest after_hash
+        by_path: Dict[str, List[Dict[str, Any]]] = {}
+        for rec in selected:
+            by_path.setdefault(rec["path"], []).append(rec)
+
+        ws = self.workspace_root.resolve()
+        conflicts: List[Dict[str, str]] = []
+        diffs: Dict[str, str] = {}
+        planned_actions: List[tuple[str, Path, Optional[str]]] = []
+
+        for rel_path, group in by_path.items():
+            abs_path = (ws / rel_path).resolve()
+            if abs_path != ws and not abs_path.is_relative_to(ws):
+                conflicts.append({"path": rel_path, "reason": "Path escapes workspace root", "diff": ""})
+                continue
+
+            before_hash = group[0].get("before_hash")
+            after_hash = group[-1].get("after_hash")
+            current_hash = SnapshotManager.file_sha256(abs_path)
+
+            before_bytes = self.snapshots.load_blob(before_hash) if before_hash else None
+            if before_hash and before_bytes is None:
+                conflicts.append({"path": rel_path, "reason": "Snapshot blob missing from .relay/snapshots", "diff": ""})
+                continue
+
+            current_text = abs_path.read_bytes().decode("utf-8", errors="replace") if abs_path.is_file() else ""
+            before_text = before_bytes.decode("utf-8", errors="replace") if before_bytes is not None else ""
+            diffs[rel_path] = SnapshotManager.create_diff(current_text, before_text, rel_path)
+
+            if current_hash != after_hash and not force:
+                after_bytes = self.snapshots.load_blob(after_hash) if after_hash else None
+                expected_after = after_bytes.decode("utf-8", errors="replace") if after_bytes is not None else ""
+                conflict_diff = SnapshotManager.create_diff(expected_after, current_text, rel_path)
+                conflicts.append(
+                    {
+                        "path": rel_path,
+                        "reason": "File was modified externally since Relay wrote it.",
+                        "diff": conflict_diff,
+                    }
+                )
+                continue
+
+            planned_actions.append((rel_path, abs_path, before_hash))
+
+        if conflicts and not force:
+            return UndoReport(
+                ok=False,
+                conflicts=conflicts,
+                diffs=diffs,
+                target_turn=target_turn,
+                message="Undo blocked due to external modifications; pass --force to overwrite.",
+            )
+
+        if not apply:
+            return UndoReport(
+                ok=True,
+                diffs=diffs,
+                target_turn=target_turn,
+                message=f"Ready to revert {len(planned_actions)} file(s) from turn {target_turn}.",
+            )
+
+        reverted: List[str] = []
+        deleted: List[str] = []
+        for rel_path, abs_path, before_hash in planned_actions:
+            if before_hash is None:
+                if abs_path.exists():
+                    abs_path.unlink()
+                deleted.append(rel_path)
+            else:
+                raw = self.snapshots.load_blob(before_hash)
+                if raw is None:
+                    continue
+                abs_path.parent.mkdir(parents=True, exist_ok=True)
+                abs_path.write_bytes(raw)
+                reverted.append(rel_path)
+
+        self.app_context.session_store.mark_file_changes_undone([c["id"] for c in selected])
+        self.app_context.event_store.record_event(
+            event_type="undo",
+            payload={
+                "target_turn": target_turn,
+                "reverted_files": reverted,
+                "deleted_files": deleted,
+                "force": force,
+            },
+            session_id=session_id,
+        )
+        return UndoReport(
+            ok=True,
+            reverted_files=reverted,
+            deleted_files=deleted,
+            diffs=diffs,
+            target_turn=target_turn,
+            message=f"Reverted {len(reverted)} file(s) and deleted {len(deleted)} newly created file(s).",
+        )
+
+    def preview_undo(self, session_id: str, target_turn: Optional[int] = None) -> UndoReport:
+        """Compute diff preview and external-modification check without modifying files."""
+        return self._plan_and_apply_undo(session_id, min_turn=target_turn, force=False, apply=False)
+
+    def undo_last_turn(self, session_id: str, force: bool = False) -> UndoReport:
+        """Revert all file changes from the most recent active turn in the session."""
+        return self._plan_and_apply_undo(session_id, min_turn=None, force=force, apply=True)
+
+    def rewind_to_turn(
+        self,
+        session_id: str,
+        target_turn: int,
+        state: Optional[AgentState] = None,
+        force: bool = False,
+    ) -> UndoReport:
+        """Revert file changes from turn `target_turn` onward and flag abandoned tail rewound in SQLite."""
+        if target_turn < 1:
+            return UndoReport(ok=False, message="Turn number for /rewind must be >= 1.")
+
+        report = self._plan_and_apply_undo(session_id, min_turn=target_turn, force=force, apply=True)
+        if not report.ok:
+            return report
+
+        rewound_rows = self.app_context.session_store.mark_messages_rewound_from_turn(session_id, target_turn)
+        report.rewound_messages = rewound_rows
+        self.app_context.event_store.record_event(
+            event_type="rewind",
+            payload={"target_turn": target_turn, "rewound_messages": rewound_rows},
+            session_id=session_id,
+        )
+        if state is not None:
+            resumed = self.resume_session(session_id)
+            state.messages = resumed.messages
+            state.turn_count = resumed.turn_count
+            state.last_compaction_iteration = None
+        report.message = (
+            f"Rewound to before turn {target_turn} ({report.rewound_messages} message(s) archived as rewound; "
+            f"{len(report.reverted_files)} reverted, {len(report.deleted_files)} deleted)."
+        )
+        return report
+
     def summarize_changes(self, state: AgentState) -> Dict[str, Any]:
-        """Summarize modifications and resource usage for a completed session or task."""
+        """Summarize modifications, denials, safety ref, and resource usage for a completed task."""
         return {
             "session_id": state.session_id,
             "turns": state.turn_count,
             "iterations": state.iteration_count,
             "changed_files": list(state.changed_files),
+            "denied_actions": [dict(d) for d in state.denied_actions],
+            "git_safety_ref": state.git_safety_ref,
             "tokens": {
                 "prompt": state.prompt_tokens_used,
                 "completion": state.completion_tokens_used,

@@ -268,12 +268,13 @@ def _finalize_file_edit(
 ) -> ToolResult:
     """Capture snapshot, write preserving line endings, update hash, syntax check, and build diff."""
     snapshots = getattr(context, "snapshots", None) or SnapshotManager(workspace_root)
-    snapshots.capture_snapshot(file_path)
+    before_snap = snapshots.capture_snapshot(file_path)
 
     written_bytes = write_preserving_line_endings(file_path, normalized_after, line_ending)
     record_file_hash(context, file_path, written_bytes)
 
     diff = SnapshotManager.create_diff(normalized_before, normalized_after, path_label)
+    snapshots.record_change(file_path, before_snap, written_bytes, context, diff_text=diff)
     header = headline or f"Successfully updated '{path_label}'."
     notes: list[str] = []
     if soft_note:

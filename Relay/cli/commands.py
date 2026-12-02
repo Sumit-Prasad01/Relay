@@ -4,7 +4,7 @@ import asyncio
 import shutil
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import typer
 from Relay.app import create_app_context
@@ -575,6 +575,8 @@ def interactive_session(
                     f"[{ACCENT}]/status[/{ACCENT}]            Show active provider, model, permissions, and stats\n"
                     f"[{ACCENT}]/permissions [m][/{ACCENT}]   Inspect or switch mode (plan, ask, auto-edit, full-auto)\n"
                     f"[{ACCENT}]/execute [file][/{ACCENT}]    Approve and execute a saved plan artifact\n"
+                    f"[{ACCENT}]/undo [--force][/{ACCENT}]    Revert the most recent turn's file changes\n"
+                    f"[{ACCENT}]/rewind <n>[/{ACCENT}]        Revert file changes and history to before turn n\n"
                     f"[{ACCENT}]/sessions[/{ACCENT}]          List recent workspace sessions\n"
                     f"[{ACCENT}]/export [format][/{ACCENT}]   Export session transcript (markdown or json)\n"
                     f"[{ACCENT}]/clear[/{ACCENT}]             Clear the terminal screen\n"
@@ -756,6 +758,18 @@ def interactive_session(
                 fmt = parts[1] if len(parts) > 1 else "markdown"
                 console.print(app_ctx.session_store.export_session(state.session_id, export_format=fmt))
                 continue
+            elif cmd == "/undo":
+                force_flag = "--force" in parts[1:] or "-f" in parts[1:]
+                _handle_interactive_undo(runtime, state, prompt_session, target_turn=None, force=force_flag)
+                continue
+            elif cmd == "/rewind":
+                if len(parts) < 2 or not parts[1].isdigit():
+                    console.print(f"[{WARNING}]Usage: /rewind <turn_number> [--force][/{WARNING}]")
+                    continue
+                target_t = int(parts[1])
+                force_flag = "--force" in parts[2:] or "-f" in parts[2:]
+                _handle_interactive_undo(runtime, state, prompt_session, target_turn=target_t, force=force_flag)
+                continue
             elif cmd == "/clear":
                 console.clear()
                 print_banner(animate=False)
@@ -924,6 +938,12 @@ async def _run_turn_stream(runtime, state, prompt: str) -> None:
                 _flush_markdown()
                 render_todo_panel(event.metadata.get("todos") or state.todos, target_console=console)
                 _start_spinner("Thinking...")
+            elif event.event_type == "compaction":
+                from rich.markup import escape
+                _stop_spinner()
+                _flush_markdown()
+                console.print(f"[{DIM}]◈ {escape(event.message or 'Compacted context history')}[/{DIM}]")
+                _start_spinner("Thinking...")
             elif event.event_type == "nudge":
                 from rich.markup import escape
                 _stop_spinner()
@@ -975,6 +995,126 @@ async def _run_turn_stream(runtime, state, prompt: str) -> None:
         f"(prompt {tok['prompt']:,} · completion {tok['completion']:,} · "
         f"context {ctx_val:,} · turn_spend {spend_val:,} · cached {cached_val:,})[/{DIM}]"
     )
+    if summary.get("git_safety_ref"):
+        ref = summary["git_safety_ref"]
+        console.print(f"[{DIM}]Git safety ref: {ref} (restore via `git reset --hard {ref}`)[/{DIM}]")
+
+
+def _handle_interactive_undo(
+    runtime,
+    state,
+    prompt_session,
+    target_turn: Optional[int],
+    force: bool = False,
+) -> None:
+    """Preview diffs/conflicts and confirm before reverting files via /undo or /rewind."""
+    from rich import box
+    from rich.panel import Panel
+    from rich.syntax import Syntax
+
+    preview = runtime.preview_undo(state.session_id, target_turn=target_turn)
+    if not preview.diffs and not preview.conflicts and target_turn is None:
+        console.print(f"[{MUTED}]{preview.message}[/{MUTED}]")
+        return
+
+    for path_key, diff_txt in preview.diffs.items():
+        if diff_txt.strip():
+            console.print(
+                Panel(
+                    Syntax(diff_txt, "diff", theme="monokai", line_numbers=True),
+                    title=f"Rollback Preview: {path_key}",
+                    box=box.ROUNDED,
+                    border_style=BORDER,
+                )
+            )
+
+    effective_force = force
+    if preview.conflicts and not force:
+        console.print(f"[{WARNING}]⚠ External modifications detected:[/{WARNING}]")
+        for c in preview.conflicts:
+            console.print(f"  - [bold]{c['path']}[/bold]: {c['reason']}")
+            if c.get("diff"):
+                console.print(Syntax(c["diff"], "diff", theme="monokai"))
+        try:
+            ans = prompt_session.prompt("Overwrite externally modified files? [y/N]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans not in ("y", "yes"):
+            console.print(f"[{MUTED}]Rollback cancelled.[/{MUTED}]")
+            return
+        effective_force = True
+    elif not force:
+        action_label = f"rewind to before turn {target_turn}" if target_turn is not None else "undo last turn changes"
+        try:
+            ans = prompt_session.prompt(f"Apply {action_label}? [y/N]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans not in ("y", "yes"):
+            console.print(f"[{MUTED}]Rollback cancelled.[/{MUTED}]")
+            return
+
+    if target_turn is not None:
+        report = runtime.rewind_to_turn(state.session_id, target_turn, state=state, force=effective_force)
+    else:
+        report = runtime.undo_last_turn(state.session_id, force=effective_force)
+    style = SUCCESS if report.ok else ERROR
+    console.print(f"[{style}]{report.message}[/{style}]")
+
+
+def undo_command(
+    session: str = typer.Option(..., "--session", "-s", help="Session ID to undo last turn changes for"),
+    force: bool = typer.Option(False, "--force", "-f", help="Overwrite files modified externally since Relay wrote them"),
+    workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="Workspace path"),
+) -> None:
+    """Non-interactively revert the latest turn's file changes for a session."""
+    from Relay.agent.runtime import AgentRuntime
+
+    app_ctx = create_app_context(workspace_root=workspace)
+    runtime = AgentRuntime(app_context=app_ctx)
+    report = runtime.undo_last_turn(session, force=force)
+    if not report.ok:
+        console.print(f"[{ERROR}]{report.message}[/{ERROR}]")
+        for c in report.conflicts:
+            console.print(f"  [{WARNING}]{c['path']}: {c['reason']}[/{WARNING}]")
+        raise typer.Exit(1)
+    console.print(f"[{SUCCESS}]{report.message}[/{SUCCESS}]")
+
+
+def _compute_ask_exit_code(state, cancelled: bool = False) -> int:
+    """Map final agent state to documented headless exit codes (0, 1, 2, 3, 130)."""
+    if cancelled or state.is_cancelled or state.finish_reason == "cancelled":
+        return 130
+    limit_reasons = {
+        "max_iterations",
+        "max_tool_calls",
+        "task_timeout",
+        "token_limit",
+        "turn_token_budget",
+        "repetitive_tool_loop",
+        "no_progress_loop",
+    }
+    if state.finish_reason in limit_reasons:
+        return 2
+    if state.last_error:
+        return 1
+    if state.denied_actions and (not state.changed_files or state.finish_reason == "permission_denied"):
+        return 3
+    return 0
+
+
+async def _run_turn_structured(runtime, state, prompt: str, stream_json: bool) -> str:
+    """Execute a headless turn emitting stream-json lines or buffering final message for json."""
+    import json
+    import sys
+
+    text_parts: list[str] = []
+    async for event in runtime.run_turn(state, prompt):
+        if event.event_type == "text_delta" and event.text_delta:
+            text_parts.append(event.text_delta)
+        if stream_json:
+            sys.stdout.write(json.dumps(event.to_dict()) + "\n")
+            sys.stdout.flush()
+    return "".join(text_parts).strip()
 
 
 def ask_command(
@@ -982,21 +1122,41 @@ def ask_command(
     provider: Optional[str] = typer.Option(None, "--provider", "-p", help="Provider override"),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Model override"),
     workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="Workspace path"),
-    permission_mode: Optional[str] = typer.Option(None, "--mode", help="Permission mode (plan, ask, auto-edit, full-auto)"),
+    permission_mode: Optional[str] = typer.Option(None, "--mode", "--permission-mode", help="Permission mode (plan, ask, auto-edit, full-auto)"),
     from_plan: Optional[Path] = typer.Option(None, "--from-plan", help="Execute a previously saved plan markdown file"),
+    allow: Optional[List[str]] = typer.Option(None, "--allow", help="Explicit allow rule (repeatable)"),
+    deny: Optional[List[str]] = typer.Option(None, "--deny", help="Explicit deny rule applied across all modes (repeatable)"),
+    output_format: str = typer.Option("text", "--output-format", help="Output format: text, json, or stream-json"),
+    max_turn_spend_tokens: Optional[int] = typer.Option(None, "--max-turn-spend-tokens", help="Override max turn token spend budget"),
+    max_iterations: Optional[int] = typer.Option(None, "--max-iterations", help="Override max iterations"),
 ) -> None:
-    """Execute a task autonomously using the agent runtime."""
+    """Execute a task autonomously (interactive or headless CI) using the agent runtime."""
+    import json
+    import sys
     from Relay.agent.runtime import AgentRuntime
+    from Relay.security.approval import ApprovalHandler
     from Relay.security.permissions import PermissionManager
+
+    fmt = output_format if isinstance(output_format, str) else "text"
+    if fmt not in ("text", "json", "stream-json"):
+        console.print(f"[red]Error: Unsupported --output-format '{fmt}'. Expected text, json, or stream-json.[/red]")
+        raise typer.Exit(1)
 
     plan_arg = from_plan if isinstance(from_plan, (str, Path)) else None
     prompt_text = prompt if isinstance(prompt, str) else ""
+    perm_arg = permission_mode if isinstance(permission_mode, str) else None
+    allow_rules = list(allow) if isinstance(allow, (list, tuple)) else []
+    deny_rules = list(deny) if isinstance(deny, (list, tuple)) else []
 
     app_ctx = create_app_context(
         workspace_root=workspace,
         provider=provider,
         model=model,
     )
+    if isinstance(max_iterations, int) and max_iterations >= 1:
+        app_ctx.config.agent.max_iterations = max_iterations
+    if isinstance(max_turn_spend_tokens, int) and max_turn_spend_tokens >= 0:
+        app_ctx.config.agent.max_turn_spend_tokens = max_turn_spend_tokens
 
     if plan_arg is not None:
         plan_path = Path(plan_arg)
@@ -1011,15 +1171,20 @@ def ask_command(
             if prompt_text
             else f"Execute the approved implementation plan below:\n\n{plan_body}"
         )
-        p_mode = permission_mode or ("auto-edit" if app_ctx.config.permission_mode == "plan" else app_ctx.config.permission_mode)
+        p_mode = perm_arg or ("auto-edit" if app_ctx.config.permission_mode == "plan" else app_ctx.config.permission_mode)
     else:
         if not prompt_text.strip():
             console.print("[red]Error: Provide a prompt or pass --from-plan <file>.[/red]")
             raise typer.Exit(1)
         effective_prompt = prompt_text
-        p_mode = permission_mode or app_ctx.config.permission_mode
+        p_mode = perm_arg or app_ctx.config.permission_mode
 
-    perm_manager = PermissionManager(mode=p_mode, workspace_root=app_ctx.workspace_root)
+    perm_manager = PermissionManager(
+        mode=p_mode,  # type: ignore[arg-type]
+        workspace_root=app_ctx.workspace_root,
+        allow_rules=allow_rules,
+        deny_rules=deny_rules,
+    )
     runtime = AgentRuntime(app_context=app_ctx, permission_manager=perm_manager)
 
     state = runtime.create_session(
@@ -1042,11 +1207,43 @@ def ask_command(
             session_id=state.session_id,
         )
 
+    is_tty = bool(sys.stdin and not getattr(sys.stdin, "closed", False) and sys.stdin.isatty() and sys.stdout and sys.stdout.isatty())
+    headless = (not is_tty) or fmt != "text"
+    suppress = fmt != "text"
+    final_message = ""
+    cancelled = False
+
     try:
-        asyncio.run(_run_turn_stream(runtime, state, effective_prompt))
+        with ApprovalHandler.headless_mode(enabled=headless, suppress_console=suppress):
+            if fmt == "text":
+                asyncio.run(_run_turn_stream(runtime, state, effective_prompt))
+            else:
+                final_message = asyncio.run(
+                    _run_turn_structured(runtime, state, effective_prompt, stream_json=(fmt == "stream-json"))
+                )
     except KeyboardInterrupt:
-        console.print("\n[yellow]Task cancelled by user (Ctrl+C).[/yellow]")
+        cancelled = True
         runtime.cancel(state)
+        if fmt == "text":
+            console.print("\n[yellow]Task cancelled by user (Ctrl+C).[/yellow]")
+
+    if fmt == "json":
+        summary = runtime.summarize_changes(state)
+        json_out = {
+            "session_id": state.session_id,
+            "stop_reason": state.finish_reason or ("cancelled" if cancelled else ("error" if state.last_error else "completed")),
+            "final_message": final_message,
+            "files_changed": summary["changed_files"],
+            "usage": summary["tokens"],
+            "denied_actions": summary["denied_actions"],
+            "git_safety_ref": summary.get("git_safety_ref"),
+        }
+        sys.stdout.write(json.dumps(json_out, indent=2) + "\n")
+        sys.stdout.flush()
+
+    exit_code = _compute_ask_exit_code(state, cancelled=cancelled)
+    if exit_code != 0:
+        raise typer.Exit(exit_code)
 
 
 def plan_command(
@@ -1063,6 +1260,11 @@ def plan_command(
         workspace=workspace,
         permission_mode="plan",
         from_plan=None,
+        allow=None,
+        deny=None,
+        output_format="text",
+        max_turn_spend_tokens=None,
+        max_iterations=None,
     )
 
 

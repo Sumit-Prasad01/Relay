@@ -1,9 +1,11 @@
 """Interactive human approval handler with dropdown and custom agent feedback (Section 7.2 & 9.1)."""
 
 import asyncio
+import contextvars
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Literal, Optional
+from typing import Iterator, Literal, Optional
 
 from rich import box
 from rich.markup import escape
@@ -13,6 +15,9 @@ from rich.text import Text
 from Relay.cli.display import ACCENT, DIM, WARNING, console, pause_active_status
 
 ApprovalActionChoice = Literal["allow", "deny", "instruct"]
+
+_HEADLESS_CTX: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar("relay_approval_headless", default=None)
+_SUPPRESS_CONSOLE_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar("relay_approval_suppress_console", default=False)
 
 
 @dataclass
@@ -34,6 +39,18 @@ def _has_running_loop() -> bool:
 
 class ApprovalHandler:
     """Interactively prompts user via a dropdown (Allow / Don't Allow / Tell agent)."""
+
+    @staticmethod
+    @contextmanager
+    def headless_mode(enabled: bool = True, suppress_console: bool = False) -> Iterator[None]:
+        """Temporarily force non-interactive auto-deny (and optional console suppression)."""
+        t1 = _HEADLESS_CTX.set(enabled)
+        t2 = _SUPPRESS_CONSOLE_CTX.set(suppress_console)
+        try:
+            yield
+        finally:
+            _HEADLESS_CTX.reset(t1)
+            _SUPPRESS_CONSOLE_CTX.reset(t2)
 
     @staticmethod
     def _prompt_dropdown_tty() -> ApprovalActionChoice:
@@ -78,7 +95,23 @@ class ApprovalHandler:
 
     @staticmethod
     def request_approval(reason: str, command_or_path: Optional[str] = None) -> ApprovalResult:
-        """Display approval panel and prompt user to Allow, Don't Allow, or Tell agent explicitly."""
+        """Display approval panel and prompt user, or auto-deny immediately when non-interactive/no TTY."""
+        forced_headless = _HEADLESS_CTX.get()
+        suppress_console = _SUPPRESS_CONSOLE_CTX.get()
+        stdin_ok = bool(sys.stdin and not getattr(sys.stdin, "closed", False) and sys.stdin.isatty())
+        stdout_ok = bool(sys.stdout and not getattr(sys.stdout, "closed", False) and sys.stdout.isatty())
+        is_tty = stdin_ok and stdout_ok
+
+        if forced_headless is True or not is_tty:
+            if not suppress_console:
+                with pause_active_status():
+                    console.print(
+                        f"[{WARNING}]✖ Auto-denied (non-interactive / no TTY):[/{WARNING}] "
+                        f"{escape(reason)}"
+                        + (f" [{DIM}]({escape(command_or_path)})[/{DIM}]" if command_or_path else "")
+                    )
+            return ApprovalResult(approved=False, action="deny")
+
         with pause_active_status():
             console.print()
             title = Text(" ⚠ Approval Required ", style=f"bold {WARNING}")
@@ -97,45 +130,23 @@ class ApprovalHandler:
                 )
             )
 
-            is_tty = bool(sys.stdin and sys.stdin.isatty() and sys.stdout and sys.stdout.isatty())
-            if is_tty:
-                try:
-                    action = ApprovalHandler._prompt_dropdown_tty()
-                except (EOFError, KeyboardInterrupt):
-                    action = "deny"
-
-                if action == "allow":
-                    console.print(f"[{DIM}]✓ Approved: {escape(command_or_path or reason)}[/{DIM}]")
-                    return ApprovalResult(approved=True, action="allow")
-
-                if action == "instruct":
-                    try:
-                        instruction = ApprovalHandler._prompt_instruction_tty()
-                    except (EOFError, KeyboardInterrupt):
-                        instruction = ""
-                    if instruction:
-                        console.print(f"[{ACCENT}]↪ Guidance captured for agent.[/{ACCENT}]")
-                        return ApprovalResult(approved=False, action="instruct", instruction=instruction)
-                    return ApprovalResult(approved=False, action="deny")
-
-                return ApprovalResult(approved=False, action="deny")
-
-            # Non-TTY fallback (piped input or simple line-buffered test harness)
-            console.print(Text("[1] Allow  [2] Don't Allow  [3] Tell agent explicitly: ", style=WARNING), end="")
             try:
-                raw = input().strip()
+                action = ApprovalHandler._prompt_dropdown_tty()
             except (EOFError, KeyboardInterrupt):
+                action = "deny"
+
+            if action == "allow":
+                console.print(f"[{DIM}]✓ Approved: {escape(command_or_path or reason)}[/{DIM}]")
+                return ApprovalResult(approved=True, action="allow")
+
+            if action == "instruct":
+                try:
+                    instruction = ApprovalHandler._prompt_instruction_tty()
+                except (EOFError, KeyboardInterrupt):
+                    instruction = ""
+                if instruction:
+                    console.print(f"[{ACCENT}]↪ Guidance captured for agent.[/{ACCENT}]")
+                    return ApprovalResult(approved=False, action="instruct", instruction=instruction)
                 return ApprovalResult(approved=False, action="deny")
 
-            low = raw.lower()
-            if low in ("1", "y", "yes", "allow"):
-                return ApprovalResult(approved=True, action="allow")
-            if low in ("3", "i", "instruct", "tell"):
-                console.print(Text("Tell agent what to do: ", style=ACCENT), end="")
-                try:
-                    instruction = input().strip()
-                except (EOFError, KeyboardInterrupt):
-                    return ApprovalResult(approved=False, action="deny")
-                if instruction:
-                    return ApprovalResult(approved=False, action="instruct", instruction=instruction)
             return ApprovalResult(approved=False, action="deny")

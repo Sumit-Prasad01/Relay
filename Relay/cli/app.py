@@ -16,6 +16,7 @@ from Relay.cli.commands import (
     plan_command,
     provider_app,
     sessions_app,
+    undo_command,
 )
 from Relay.cli.display import console, print_banner
 
@@ -37,6 +38,7 @@ app.command("init", help="Initialize workspace with .relay/ and AGENTS.md")(init
 app.command("doctor", help="Run system diagnostics and verify environment")(doctor_command)
 app.command("ask", help="Execute an autonomous coding task")(ask_command)
 app.command("plan", help="Produce an inspection and execution plan in read-only mode")(plan_command)
+app.command("undo", help="Revert the latest turn's file changes for a session")(undo_command)
 
 
 @app.callback(invoke_without_command=True)

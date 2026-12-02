@@ -23,6 +23,7 @@ AgentEventType = Literal[
     "retry_attempt",
     "security_warning",
     "todo_updated",
+    "compaction",
     "nudge",
     "plan_saved",
     "mode_changed",

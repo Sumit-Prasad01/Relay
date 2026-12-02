@@ -337,12 +337,13 @@ class WriteFileTool(BaseTool):
 
         # Capture pre-change snapshot
         snapshots = getattr(context, "snapshots", None) or SnapshotManager(workspace_root)
-        snapshots.capture_snapshot(file_path)
+        before_snap = snapshots.capture_snapshot(file_path)
 
         file_path.parent.mkdir(parents=True, exist_ok=True)
         raw_bytes = content.encode("utf-8")
         file_path.write_bytes(raw_bytes)
         record_file_hash(context, file_path, raw_bytes)
+        snapshots.record_change(file_path, before_snap, raw_bytes, context)
 
         syntax_warn = check_python_syntax(file_path, normalize_newlines(content), context)
         msg = f"Successfully wrote {len(content)} characters to {path_label}."

@@ -78,3 +78,74 @@ def deserialize_from_storage(row: Dict[str, Any]) -> ModelMessage:
         tool_calls=tool_calls,
         tool_call_id=tool_call_id,
     )
+
+
+def validate_and_repair_history(
+    messages: List[ModelMessage],
+    strict: bool = False,
+) -> tuple[List[ModelMessage], int]:
+    """Ensure every assistant tool_call has a matching tool result and no orphaned tool messages exist.
+
+    When `strict=True` (tests), raises ValueError on structural violations.
+    When `strict=False` (runtime/resume), synthesizes interrupted tool results or drops orphans.
+    Returns `(repaired_messages, repair_count)`.
+    """
+    repaired: List[ModelMessage] = []
+    repairs = 0
+    i = 0
+    n = len(messages)
+
+    while i < n:
+        msg = messages[i]
+        if msg.role == "assistant" and msg.tool_calls:
+            expected_order = [tc.id for tc in msg.tool_calls if tc.id]
+            expected_set = set(expected_order)
+            repaired.append(msg)
+
+            matched_tools: Dict[str, ModelMessage] = {}
+            j = i + 1
+            while j < n and messages[j].role == "tool":
+                t_msg = messages[j]
+                tc_id = t_msg.tool_call_id or ""
+                if tc_id in expected_set and tc_id not in matched_tools:
+                    matched_tools[tc_id] = t_msg
+                else:
+                    if strict:
+                        raise ValueError(
+                            f"Orphaned or duplicate tool result '{tc_id}' after assistant message at index {i}."
+                        )
+                    repairs += 1
+                j += 1
+
+            missing = [tc_id for tc_id in expected_order if tc_id not in matched_tools]
+            if missing and strict:
+                raise ValueError(
+                    f"Dangling tool call(s) {missing} without matching tool results at index {i}."
+                )
+
+            for tc_id in expected_order:
+                if tc_id in matched_tools:
+                    repaired.append(matched_tools[tc_id])
+                else:
+                    repairs += 1
+                    repaired.append(
+                        ModelMessage(
+                            role="tool",
+                            content="[interrupted: tool execution did not complete before session ended]",
+                            tool_call_id=tc_id,
+                        )
+                    )
+            i = j
+            continue
+
+        if msg.role == "tool":
+            if strict:
+                raise ValueError(f"Orphaned tool message (tool_call_id={msg.tool_call_id}) at index {i}.")
+            repairs += 1
+            i += 1
+            continue
+
+        repaired.append(msg)
+        i += 1
+
+    return repaired, repairs

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 from enum import Enum
 from pathlib import Path
-from typing import Literal, Optional, Tuple
+from typing import List, Literal, Optional, Sequence, Tuple
 
 from Relay.security.command_policy import CommandPolicy, CommandRisk
 
@@ -90,9 +91,72 @@ def is_safe_file_glob(file_glob: str) -> bool:
 class PermissionManager:
     """Authoritative gatekeeper evaluating tool operations against policy and active mode."""
 
-    def __init__(self, workspace_root: Path, mode: PermissionMode = "ask"):
+    def __init__(
+        self,
+        workspace_root: Path,
+        mode: PermissionMode = "ask",
+        allow_rules: Optional[Sequence[str]] = None,
+        deny_rules: Optional[Sequence[str]] = None,
+    ):
         self.workspace_root = workspace_root.resolve()
         self.mode: PermissionMode = mode
+        self.allow_rules: List[str] = [r.strip() for r in (allow_rules or []) if r and r.strip()]
+        self.deny_rules: List[str] = [r.strip() for r in (deny_rules or []) if r and r.strip()]
+
+    def _matches_single_command_pattern(self, segment: str, pattern: str) -> bool:
+        """Structurally match a parsed command segment against an argv/prefix pattern."""
+        tokens = CommandPolicy._tokenize(segment)
+        core_tokens, _ = CommandPolicy._strip_env_and_wrappers(tokens)
+        if not core_tokens:
+            return False
+        canonical = " ".join(core_tokens).lower()
+        pat = pattern.strip().lower()
+        return fnmatch.fnmatch(canonical, pat) or canonical == pat
+
+    def _matches_rule(self, rule: str, tool_name: str, category: str, arguments: dict, is_allow: bool) -> bool:
+        """Evaluate whether a structural allow/deny rule matches the tool invocation."""
+        spec = rule.strip()
+        if not spec:
+            return False
+
+        # Tool-scoped rules: e.g. "edit_file:*.py", "run_command:pytest *", "tool:write_file", or exact tool name
+        if spec.lower() == tool_name.lower() or spec.lower() == f"tool:{tool_name.lower()}":
+            return True
+
+        target_pattern = spec
+        if ":" in spec:
+            prefix, rest = spec.split(":", 1)
+            prefix_low = prefix.strip().lower()
+            if prefix_low == "tool" and rest.strip().lower() == tool_name.lower():
+                return True
+            if prefix_low != tool_name.lower():
+                return False
+            target_pattern = rest.strip()
+
+        if tool_name in ("run_command", "run_tests"):
+            cmd = str(arguments.get("command") or ("pytest" if tool_name == "run_tests" else ""))
+            seg_ops = CommandPolicy.split_command_with_ops(cmd)
+            if not seg_ops:
+                return False
+            segments = [seg for seg, _ in seg_ops]
+            if is_allow:
+                # For allow rules, EVERY segment in a compound command must satisfy the pattern
+                return all(self._matches_single_command_pattern(seg, target_pattern) for seg in segments)
+            return any(self._matches_single_command_pattern(seg, target_pattern) for seg in segments)
+
+        path_arg = arguments.get("path") or arguments.get("file")
+        if path_arg:
+            ok, resolved, _ = resolve_workspace_path(self.workspace_root, str(path_arg))
+            rel = (
+                resolved.relative_to(self.workspace_root).as_posix()
+                if (ok and resolved is not None)
+                else str(path_arg).replace("\\", "/")
+            )
+            pat = target_pattern.replace("\\", "/")
+            if fnmatch.fnmatch(rel.lower(), pat.lower()) or fnmatch.fnmatch(Path(rel).name.lower(), pat.lower()):
+                return True
+
+        return False
 
     def check_file_path(self, target_path: Path) -> bool:
         """Verify target path is strictly within the workspace root (prevent path traversal)."""
@@ -107,6 +171,30 @@ class PermissionManager:
         tainted: bool = False,
     ) -> Tuple[PermissionAction, Optional[str]]:
         """Determine whether tool invocation is allowed, needs human approval, or is denied."""
+        action, reason = self._evaluate_base_policy(tool_name, category, arguments, tainted=tainted)
+
+        # Explicit deny rules win over base policy and allow rules (after structural checks)
+        if action != PermissionAction.DENY and self.deny_rules:
+            for rule in self.deny_rules:
+                if self._matches_rule(rule, tool_name, category, arguments, is_allow=False):
+                    return PermissionAction.DENY, f"Blocked by explicit deny rule '{rule}'."
+
+        # Explicit allow rules promote ASK -> ALLOW when session is untainted
+        if action == PermissionAction.ASK and not tainted and self.allow_rules:
+            for rule in self.allow_rules:
+                if self._matches_rule(rule, tool_name, category, arguments, is_allow=True):
+                    return PermissionAction.ALLOW, None
+
+        return action, reason
+
+    def _evaluate_base_policy(
+        self,
+        tool_name: str,
+        category: str,  # read, write, execute, git
+        arguments: dict,
+        tainted: bool = False,
+    ) -> Tuple[PermissionAction, Optional[str]]:
+        """Evaluate baseline mode/path/command policy before explicit rule overrides."""
         # 1. Plan mode: Absolutely no mutations or command executions
         if self.mode == "plan":
             if category in ("write", "execute", "git"):
