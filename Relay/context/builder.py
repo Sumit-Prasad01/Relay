@@ -12,6 +12,7 @@ from Relay.context.instructions import InstructionLoader
 from Relay.context.project import ProjectDiscovery
 from Relay.context.ranking import RelevanceRanker
 from Relay.context.tokenizer import TokenBudget, TokenEstimator
+from Relay.integrations.skills import SkillManager
 from Relay.providers.base import ModelMessage
 
 
@@ -38,6 +39,7 @@ class ContextBuilder:
         self.discovery = ProjectDiscovery(self.workspace_root)
         self.instruction_loader = InstructionLoader(self.workspace_root)
         self.ranker = RelevanceRanker(self.workspace_root)
+        self.skill_manager = SkillManager(self.workspace_root)
 
     def build_system_prompt(self, base_system_prompt: str) -> str:
         """Compose stable system prompt with capped project instructions and static environment details.
@@ -69,13 +71,21 @@ class ContextBuilder:
         env_lines.append("</environment>")
         env_block = "\n".join(env_lines)
 
-        # 2. Project instructions (AGENTS.md), bounded so discovery + AGENTS.md <= discovery_cap
+        # 2. Project instructions (AGENTS.md) & metadata-only skills, bounded by discovery_cap
         discovery_cap = self.context_config.effective_discovery_cap(self.budget.max_context_tokens)
         env_tokens = TokenEstimator.estimate_text(env_block)
-        agents_budget = max(0, discovery_cap - env_tokens)
-        instructions = self.instruction_loader.load_instructions(max_tokens=agents_budget)
+        remaining_budget = max(0, discovery_cap - env_tokens)
+
+        skills_budget = min(getattr(self.context_config, "max_skills_tokens", 300), remaining_budget)
+        skills_block = self.skill_manager.format_skills_for_prompt(max_tokens=skills_budget) if skills_budget >= 20 else ""
+        if skills_block:
+            remaining_budget = max(0, remaining_budget - TokenEstimator.estimate_text(skills_block))
+
+        instructions = self.instruction_loader.load_instructions(max_tokens=remaining_budget)
         if instructions:
             parts.append(instructions)
+        if skills_block:
+            parts.append(skills_block)
 
         parts.append(env_block)
         return "\n\n".join(parts)

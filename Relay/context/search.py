@@ -8,9 +8,10 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 from Relay.context.ignore import IgnoreRules
+from Relay.security.permissions import is_path_denied
 
 
 @dataclass
@@ -25,9 +26,10 @@ class SearchMatch:
 class CodeSearchEngine:
     """Searches codebases for keywords, regexes, and symbols."""
 
-    def __init__(self, workspace_root: Path):
+    def __init__(self, workspace_root: Path, deny_paths: Optional[Sequence[str]] = None):
         self.workspace_root = workspace_root.resolve()
         self.ignore_rules = IgnoreRules(self.workspace_root)
+        self.deny_paths = deny_paths
         self.rg_path = shutil.which("rg")
 
     def search(
@@ -112,6 +114,8 @@ class CodeSearchEngine:
                 continue
             if self.ignore_rules.is_ignored(full_p):
                 continue
+            if is_path_denied(full_p, self.workspace_root, self.deny_paths):
+                continue
 
             rel_path = resolved_p.relative_to(self.workspace_root).as_posix()
             line_no = int(payload.get("line_number", 0))
@@ -179,6 +183,8 @@ class CodeSearchEngine:
             except OSError:
                 continue
             if not p.is_file() or self.ignore_rules.is_ignored(p):
+                continue
+            if is_path_denied(p, self.workspace_root, self.deny_paths):
                 continue
             if file_glob and not p.match(file_glob):
                 continue

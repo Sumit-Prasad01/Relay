@@ -20,6 +20,7 @@ class MCPServerConfig:
     args: List[str] = field(default_factory=list)
     env: Dict[str, str] = field(default_factory=dict)
     enabled: bool = True
+    trusted: bool = False
     timeout_seconds: int = 30
 
 

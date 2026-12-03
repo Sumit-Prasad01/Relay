@@ -1,6 +1,6 @@
 """Pydantic schemas for Relay configuration (Section 15)."""
 
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -101,6 +101,7 @@ class ContextConfig(BaseModel):
     auto_retrieval: Literal["first_iteration", "off", "every_iteration"] = "first_iteration"
     discovery_max_pct: float = Field(default=0.04, gt=0.0, le=0.5)
     discovery_max_tokens: int = Field(default=4000, ge=100)
+    max_skills_tokens: int = Field(default=300, ge=30, le=2000)
     retrieval_max_pct: float = Field(default=0.08, gt=0.0, le=0.5)
     retrieval_max_tokens: int = Field(default=8000, ge=100)
     retrieval_min_score: float = Field(default=2.5, ge=0.0)
@@ -113,11 +114,71 @@ class ContextConfig(BaseModel):
         return min(max(1, int(max_context_tokens * self.retrieval_max_pct)), self.retrieval_max_tokens)
 
 
+DEFAULT_DENY_PATHS: List[str] = [
+    ".env",
+    ".env.*",
+    "**/.env",
+    "**/.env.*",
+    "**/*.pem",
+    "**/*.key",
+    "**/*.p12",
+    "**/*.pfx",
+    "~/.ssh/**",
+    "**/.ssh/**",
+    "~/.aws/**",
+    "**/.aws/**",
+    "~/.config/gcloud/**",
+    "**/id_rsa*",
+    "**/id_ed25519*",
+]
+
+
+class MCPServerTrustConfig(BaseModel):
+    trusted: bool = False
+
+
 class SecurityConfig(BaseModel):
     prompt_injection_hardening: bool = True
     wrap_tool_outputs: bool = True
     taint_gating: bool = True
     taint_ttl_iterations: int = Field(default=5, ge=1, le=50)
+    deny_paths: List[str] = Field(default_factory=lambda: list(DEFAULT_DENY_PATHS))
+    use_default_deny_paths: bool = True
+    redact_tool_secrets: bool = True
+    trusted_mcp_servers: List[str] = Field(default_factory=list)
+    mcp_servers: Dict[str, MCPServerTrustConfig] = Field(default_factory=dict)
+
+    def is_mcp_server_trusted(self, server_name: str) -> bool:
+        srv = (server_name or "").strip()
+        if not srv:
+            return False
+        if srv in self.trusted_mcp_servers:
+            return True
+        cfg = self.mcp_servers.get(srv)
+        return bool(cfg and cfg.trusted)
+
+    def effective_deny_paths(self) -> List[str]:
+        if not self.use_default_deny_paths:
+            return [p for p in self.deny_paths if p and p not in DEFAULT_DENY_PATHS]
+        seen: List[str] = []
+        for p in [*DEFAULT_DENY_PATHS, *self.deny_paths]:
+            if p and p not in seen:
+                seen.append(p)
+        return seen
+
+
+class MCPServerEntryConfig(BaseModel):
+    command: str = ""
+    args: List[str] = Field(default_factory=list)
+    env: Dict[str, str] = Field(default_factory=dict)
+    enabled: bool = True
+    trusted: bool = False
+    timeout_seconds: int = Field(default=30, ge=1, le=600)
+
+
+class MCPConfig(BaseModel):
+    servers: Dict[str, MCPServerEntryConfig] = Field(default_factory=dict)
+    schema_warn_threshold_tokens: int = Field(default=3000, ge=100)
 
 
 class RootConfig(BaseModel):
@@ -135,3 +196,4 @@ class RootConfig(BaseModel):
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
     context: ContextConfig = Field(default_factory=ContextConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
+    mcp: MCPConfig = Field(default_factory=MCPConfig)

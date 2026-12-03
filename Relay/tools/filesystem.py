@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from Relay.context.ignore import IgnoreRules
-from Relay.security.permissions import is_safe_file_glob, resolve_workspace_path
+from Relay.security.permissions import is_path_denied, is_safe_file_glob, resolve_workspace_path
 from Relay.security.snapshots import SnapshotManager
 from Relay.tools.base import BaseTool, ToolResult
 from Relay.tools.output_limits import cap_line_width, get_tool_limits
@@ -31,13 +31,13 @@ def _is_external_symlink(path: Path, workspace_root: Path) -> bool:
 
 class ListFilesTool(BaseTool):
     name = "list_files"
-    description = "List files and directories inside a workspace directory."
+    description = "List directory entries."
     category = "read"
     parameters = {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Relative directory path (default: root)"},
-            "max_results": {"type": "integer", "description": "Maximum entries to return", "default": 200},
+            "path": {"type": "string", "description": "Directory"},
+            "max_results": {"type": "integer", "description": "Max entries", "default": 200},
         },
     }
 
@@ -97,14 +97,14 @@ class ListFilesTool(BaseTool):
 
 class FindFilesTool(BaseTool):
     name = "find_files"
-    description = "Find workspace files matching a glob pattern (e.g. '*.py' or '**/test_*.py')."
+    description = "Find workspace files matching a relative glob."
     category = "read"
     parameters = {
         "type": "object",
         "properties": {
-            "pattern": {"type": "string", "description": "Glob pattern to match relative file paths"},
-            "path": {"type": "string", "description": "Optional subdirectory to search under (default: '.')", "default": "."},
-            "max_results": {"type": "integer", "description": "Maximum matching files to return", "default": 200},
+            "pattern": {"type": "string", "description": "Glob pattern"},
+            "path": {"type": "string", "description": "Base dir", "default": "."},
+            "max_results": {"type": "integer", "description": "Max entries", "default": 200},
         },
         "required": ["pattern"],
     }
@@ -188,17 +188,14 @@ class FindFilesTool(BaseTool):
 
 class ReadFileTool(BaseTool):
     name = "read_file"
-    description = (
-        "Read file contents with line numbers (pass offset/limit for large files). "
-        "Do not include the 'N | ' line prefix when calling edit_file or apply_patch."
-    )
+    description = "Read numbered lines (pass offset/limit on large files; strip prefixes before editing)."
     category = "read"
     parameters = {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Relative file path to read"},
-            "offset": {"type": "integer", "description": "Start line (1-indexed)", "default": 1},
-            "limit": {"type": "integer", "description": "Maximum lines to read", "default": 250},
+            "path": {"type": "string", "description": "File path"},
+            "offset": {"type": "integer", "description": "1-indexed start", "default": 1},
+            "limit": {"type": "integer", "description": "Max lines", "default": 250},
         },
         "required": ["path"],
     }
@@ -213,6 +210,18 @@ class ReadFileTool(BaseTool):
                 message=err or f"Path '{path_label}' is outside workspace boundaries.",
                 hint="Pass a relative path inside the workspace, or call list_files on '.' first.",
                 content=f"Blocked by policy: {err}",
+            )
+        deny_match = is_path_denied(
+            file_path,
+            workspace_root,
+            getattr(context, "deny_paths", None),
+        )
+        if deny_match:
+            return ToolResult.failure(
+                code="permission_denied",
+                message=f"Access denied: '{path_label}' matches protected deny rule '{deny_match}'.",
+                hint="Secret and credential paths cannot be read by tools.",
+                content=f"Blocked by policy: '{path_label}' matches deny rule '{deny_match}'.",
             )
         limits = get_tool_limits(context)
 
@@ -312,16 +321,13 @@ class ReadFileTool(BaseTool):
 
 class WriteFileTool(BaseTool):
     name = "write_file"
-    description = (
-        "Use edit_file or apply_patch for modifying existing files; "
-        "use write_file only for new files or full rewrites."
-    )
+    description = "Use edit_file or apply_patch for modifying existing files; write_file is for new files or full rewrites."
     category = "write"
     parameters = {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Relative file path to write"},
-            "content": {"type": "string", "description": "Full file contents"},
+            "path": {"type": "string", "description": "File path"},
+            "content": {"type": "string", "description": "Full content"},
         },
         "required": ["path", "content"],
     }

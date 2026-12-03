@@ -1,6 +1,6 @@
 """Security policy and permission checks for untrusted MCP tools (Section 14.4)."""
 
-from typing import Dict, Literal, Optional, Set
+from typing import Dict, Literal, Set
 from pydantic import BaseModel, Field
 
 ToolCategory = Literal["read", "write", "execute", "git"]
@@ -11,6 +11,7 @@ class MCPToolPolicy(BaseModel):
 
     server_name: str
     enabled: bool = True
+    trusted: bool = False
     default_category: ToolCategory = "execute"
     tool_categories: Dict[str, ToolCategory] = Field(default_factory=dict)
     blocked_tools: Set[str] = Field(default_factory=set)

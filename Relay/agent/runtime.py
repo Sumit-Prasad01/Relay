@@ -16,6 +16,7 @@ from Relay.providers.base import ModelMessage
 from Relay.providers.factory import create_provider
 from Relay.security.permissions import PermissionManager
 from Relay.security.snapshots import SnapshotManager
+from Relay.tools.mcp.manager import MCPManager
 from Relay.tools.registry import create_default_registry
 
 
@@ -50,10 +51,17 @@ class AgentRuntime:
         self.permission_manager = permission_manager or PermissionManager(
             mode=self.config.permission_mode,
             workspace_root=self.workspace_root,
+            security_config=self.config.security,
         )
 
-        # 2. Tool registry
+        # 2. Tool registry & configured MCP servers
         self.tool_registry = create_default_registry(permission_manager=self.permission_manager)
+        for srv_name, srv_cfg in self.config.mcp.servers.items():
+            if srv_cfg.trusted:
+                self.permission_manager.trusted_mcp_servers.add(srv_name)
+        self.mcp_manager = MCPManager(self.workspace_root)
+        if self.config.mcp.servers:
+            self.mcp_manager.attach_from_config(self.tool_registry, self.config.mcp)
 
         # 3. Context builder
         budget = TokenBudget(

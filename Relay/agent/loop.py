@@ -56,6 +56,9 @@ class ToolExecutionContext:
     permission_mode: str = "ask"
     todos: Optional[List[Dict[str, str]]] = None
     turn_number: int = 0
+    event_store: Optional[EventStore] = None
+    deny_paths: Optional[List[str]] = None
+    redact_tool_secrets: bool = True
 
 
 class AgentLoop:
@@ -130,6 +133,9 @@ class AgentLoop:
             permission_mode=perm_mode,
             todos=state.todos,
             turn_number=state.turn_count,
+            event_store=self.event_store,
+            deny_paths=self.config.security.effective_deny_paths(),
+            redact_tool_secrets=self.config.security.redact_tool_secrets,
         )
 
         # 2. Agent cycle
@@ -412,9 +418,17 @@ class AgentLoop:
                     user_input,
                     recent_files=state.changed_files,
                 )
+            extra_blocks: List[str] = []
+            if retrieved_block:
+                extra_blocks.append(retrieved_block)
+            if turn_iter == 0:
+                skill_mgr = getattr(self.context_builder, "skill_manager", None)
+                if skill_mgr is not None:
+                    for mentioned_skill in skill_mgr.detect_explicit_mentions(user_input):
+                        extra_blocks.append(skill_mgr.format_skill_body(mentioned_skill))
             volatile_context = self.context_builder.build_volatile_context(
                 changed_files=state.changed_files,
-                extra_blocks=[retrieved_block] if retrieved_block else None,
+                extra_blocks=extra_blocks or None,
             )
             soft_elision_cfg: Optional[ElisionConfig] = None
             force_soft_elision = False

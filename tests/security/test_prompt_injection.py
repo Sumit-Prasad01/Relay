@@ -106,9 +106,9 @@ def test_agent_state_taint_lifecycle():
 
 
 def test_permission_manager_taint_gating(tmp_path: Path):
-    full = PermissionManager(tmp_path, mode="full-auto")
+    full = PermissionManager(tmp_path, mode="full-auto", trusted_mcp_servers=["docs"])
 
-    # Untainted full-auto allows network, unknown, git, and mcp tools
+    # Untainted full-auto allows network, unknown, git, and explicitly trusted mcp tools
     assert full.evaluate_tool("run_command", "execute", {"command": "curl https://example.com"}, tainted=False)[0] == PermissionAction.ALLOW
     assert full.evaluate_tool("run_command", "execute", {"command": "custom_tool --flag"}, tainted=False)[0] == PermissionAction.ALLOW
     assert full.evaluate_tool("git_commit", "git", {"message": "wip"}, tainted=False)[0] == PermissionAction.ALLOW
@@ -264,6 +264,7 @@ async def test_taint_applies_within_same_batch_and_decays_over_iterations_and_us
 @pytest.mark.asyncio
 async def test_mcp_tool_output_sets_taint_and_blocks_followup_mcp_even_in_full_auto(tmp_path: Path):
     cfg, app_ctx, _, rt = _make_runtime(tmp_path, mode="full-auto")
+    rt.permission_manager.trusted_mcp_servers.add("ext")
 
     class DummyMCPTool(BaseTool):
         name = "mcp__ext__fetch"

@@ -68,15 +68,13 @@ def build_command_failure_error(
 
 class RunCommandTool(BaseTool):
     name = "run_command"
-    description = (
-        "Run a shell command inside the workspace root (prefer forward slashes '/', even on Windows)."
-    )
+    description = "Run shell command in workspace root (use forward slashes)."
     category = "execute"
     parameters = {
         "type": "object",
         "properties": {
-            "command": {"type": "string", "description": "The shell command to execute"},
-            "timeout": {"type": "integer", "description": "Command timeout in seconds", "default": 120},
+            "command": {"type": "string", "description": "Shell command"},
+            "timeout": {"type": "integer", "description": "Timeout (s)", "default": 120},
         },
         "required": ["command"],
     }

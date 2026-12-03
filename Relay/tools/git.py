@@ -43,7 +43,7 @@ def _git_run(cmd: list[str], cwd: Path) -> ToolResult:
 
 class GitStatusTool(BaseTool):
     name = "git_status"
-    description = "Show the working tree status."
+    description = "Show git status."
     category = "read"
     parameters = {"type": "object", "properties": {}}
 
@@ -54,12 +54,12 @@ class GitStatusTool(BaseTool):
 
 class GitDiffTool(BaseTool):
     name = "git_diff"
-    description = "Show changes between commits, commit and working tree, etc."
+    description = "Show working tree or file git diff."
     category = "read"
     parameters = {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Optional specific file path to diff"},
+            "path": {"type": "string", "description": "File path"},
         },
     }
 
@@ -101,12 +101,12 @@ class GitDiffTool(BaseTool):
 
 class GitLogTool(BaseTool):
     name = "git_log"
-    description = "Show commit logs."
+    description = "Show recent git commits."
     category = "read"
     parameters = {
         "type": "object",
         "properties": {
-            "max_count": {"type": "integer", "description": "Number of commits to return", "default": 30},
+            "max_count": {"type": "integer", "description": "Max commits", "default": 30},
         },
     }
 
@@ -124,13 +124,13 @@ class GitLogTool(BaseTool):
 
 class GitBranchTool(BaseTool):
     name = "git_branch"
-    description = "Create or switch git branches."
+    description = "Switch or create git branch."
     category = "git"
     parameters = {
         "type": "object",
         "properties": {
             "name": {"type": "string", "description": "Branch name"},
-            "create": {"type": "boolean", "description": "Create new branch", "default": False},
+            "create": {"type": "boolean", "description": "Create new", "default": False},
         },
         "required": ["name"],
     }
@@ -150,13 +150,13 @@ class GitBranchTool(BaseTool):
 
 class GitCommitTool(BaseTool):
     name = "git_commit"
-    description = "Record changes to the repository."
+    description = "Create git commit."
     category = "git"
     parameters = {
         "type": "object",
         "properties": {
             "message": {"type": "string", "description": "Commit message"},
-            "all": {"type": "boolean", "description": "Stage all modified files (-a)", "default": True},
+            "all": {"type": "boolean", "description": "Stage modified", "default": True},
         },
         "required": ["message"],
     }

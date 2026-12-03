@@ -19,7 +19,7 @@ from Relay.tools.patch import suggest_near_miss_files
 
 class DiagnoseProjectTool(BaseTool):
     name = "diagnose_project"
-    description = "Detect repository languages, manifests, test commands, and instruction files."
+    description = "Detect repo languages, manifests, and test/lint commands."
     category = "read"
     parameters = {"type": "object", "properties": {}}
 
@@ -42,7 +42,7 @@ class DiagnoseProjectTool(BaseTool):
 
 class GetEnvironmentTool(BaseTool):
     name = "get_environment"
-    description = "Return runtime details: OS, Python version, interpreter path, and architecture."
+    description = "Return OS, Python version, and architecture."
     category = "read"
     parameters = {"type": "object", "properties": {}}
 
@@ -59,12 +59,12 @@ class GetEnvironmentTool(BaseTool):
 
 class GetDiagnosticsTool(BaseTool):
     name = "get_diagnostics"
-    description = "Check Python syntax (ast.parse) and optional ruff lint diagnostics for a file or workspace."
+    description = "Check Python AST syntax and optional ruff diagnostics."
     category = "read"
     parameters = {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Optional relative file or directory path (default: '.')"},
+            "path": {"type": "string", "description": "Target path"},
         },
     }
 

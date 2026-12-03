@@ -9,11 +9,19 @@ from typing import Any, Dict
 
 # Secret patterns for redaction
 _SECRET_PATTERNS = [
+    re.compile(
+        r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----",
+        re.MULTILINE,
+    ),
     re.compile(r"gsk_[a-zA-Z0-9]{40,}", re.IGNORECASE),  # Groq API key
-    re.compile(r"sk-[a-zA-Z0-9_\-]{20,}", re.IGNORECASE),  # OpenAI / general sk
     re.compile(r"sk-ant-[a-zA-Z0-9_\-]{20,}", re.IGNORECASE),  # Anthropic key
     re.compile(r"sk-or-v1-[a-zA-Z0-9]{32,}", re.IGNORECASE),  # OpenRouter key
+    re.compile(r"sk-[a-zA-Z0-9_\-]{20,}", re.IGNORECASE),  # OpenAI / general sk
     re.compile(r"AIzaSy[a-zA-Z0-9_\-]{30,}", re.IGNORECASE),  # Google Gemini key
+    re.compile(r"ghp_[A-Za-z0-9]{36}"),  # GitHub classic PAT
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),  # GitHub fine-grained PAT
+    re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),  # Slack token
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),  # AWS Access Key ID
     re.compile(r"(api[_-]?key|secret|password|bearer|token)\s*[:=]\s*['\"]?([a-zA-Z0-9_\-\.]{8,})['\"]?", re.IGNORECASE),
 ]
 

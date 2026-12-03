@@ -11,26 +11,23 @@ _VALID_STATUSES = ("pending", "in_progress", "completed")
 
 class TodoWriteTool(BaseTool):
     name = "todo_write"
-    description = (
-        "Replace the session planning checklist with an ordered list of {id, content, status} items "
-        "(use for tasks with 3+ steps; keep at most one item 'in_progress')."
-    )
+    description = "Replace task checklist (use for 3+ steps; at most one 'in_progress')."
     category = "read"
     parameters = {
         "type": "object",
         "properties": {
             "todos": {
                 "type": "array",
-                "description": "Full replacement list of todo items",
+                "description": "Checklist items",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "id": {"type": "string", "description": "Short unique step identifier"},
-                        "content": {"type": "string", "description": "Actionable step description"},
+                        "id": {"type": "string", "description": "Unique id"},
+                        "content": {"type": "string", "description": "Step text"},
                         "status": {
                             "type": "string",
                             "enum": ["pending", "in_progress", "completed"],
-                            "description": "Current step status",
+                            "description": "Status",
                         },
                     },
                     "required": ["id", "content", "status"],

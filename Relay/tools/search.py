@@ -27,25 +27,23 @@ def _format_match_lines(m: SearchMatch, context_lines: int) -> list[str]:
 
 class SearchCodeTool(BaseTool):
     name = "search_code"
-    description = (
-        "Search workspace code for text or regex patterns. Use output_mode='files' for cheap file discovery."
-    )
+    description = "Search code text or regex; use output_mode='files' for paths only."
     category = "read"
     parameters = {
         "type": "object",
         "properties": {
-            "query": {"type": "string", "description": "Text or regex to search for"},
-            "is_regex": {"type": "boolean", "description": "Treat query as regular expression", "default": False},
-            "file_glob": {"type": "string", "description": "Optional file glob filter, e.g. '*.py'"},
+            "query": {"type": "string", "description": "Text or regex"},
+            "is_regex": {"type": "boolean", "description": "Use regex", "default": False},
+            "file_glob": {"type": "string", "description": "Relative glob"},
             "output_mode": {
                 "type": "string",
                 "enum": ["matches", "files", "count"],
-                "description": "Output format: matches (lines), files (paths only), or count (per-file counts)",
+                "description": "Format",
                 "default": "matches",
             },
-            "context_lines": {"type": "integer", "description": "Context lines around each match (-C)", "default": 0},
-            "case_sensitive": {"type": "boolean", "description": "Force case-sensitive (true) or insensitive (false) search"},
-            "max_results": {"type": "integer", "description": "Maximum matches to return", "default": 50},
+            "context_lines": {"type": "integer", "description": "Context lines", "default": 0},
+            "case_sensitive": {"type": "boolean", "description": "Case sensitive"},
+            "max_results": {"type": "integer", "description": "Max results", "default": 50},
         },
         "required": ["query"],
     }
@@ -73,7 +71,7 @@ class SearchCodeTool(BaseTool):
         context_lines = max(0, int(arguments.get("context_lines") or 0))
         case_sensitive = arguments.get("case_sensitive")
 
-        engine = CodeSearchEngine(workspace_root)
+        engine = CodeSearchEngine(workspace_root, deny_paths=getattr(context, "deny_paths", None))
         limits = get_tool_limits(context)
 
         requested_max = arguments.get("max_results")

@@ -70,7 +70,8 @@ Inside an interactive `relay` session:
 - `/model` — Switch provider, API key, or model mid-session (also supports `/model <model>`, `/model <provider>`, or `/model <provider> <model>`)
 - `/diff` — Show working tree unified git diff
 - `/status` — Show active provider, model, permission mode, modified files, and token usage
-- `/permissions [mode]` — Inspect or switch permission mode (`plan`, `ask`, `auto-edit`, `full-auto`)
+- `/permissions [mode|list|revoke <id>]` — Switch permission mode (`plan`, `ask`, `auto-edit`, `full-auto`), list active scoped rules & trusted MCP servers, or revoke a rule
+- `/mcp [list|enable <name>|disable <name>]` — Inspect attached MCP servers and toggle server tool schemas for the current session
 - `/sessions` — List recent sessions for the current workspace
 - `/export [format]` — Export the session transcript (`markdown` or `json`)
 - `/clear` — Clear the terminal screen
@@ -127,9 +128,11 @@ Relay resolves configuration in strict precedence order:
 
 ### Permission Modes & Interactive Approvals
 - **`plan`**: Read-only exploration. No file writes or state-changing commands permitted.
-- **`ask`** (Default): Read operations run automatically; file writes and shell commands show a preview and open a 3-choice dropdown (**Allow**, **Don't Allow**, or **Tell agent explicitly**).
+- **`ask`** (Default): Read operations run automatically; file writes and shell commands show a preview and open an approval dropdown (**Allow**, **Allow for this session**, **Always allow in this workspace** when safe to persist, **Don't Allow**, or **Tell agent explicitly**). Persisted workspace rules are stored in `.relay/permissions.toml` and managed via `/permissions list` and `/permissions revoke <id>`.
 - **`auto-edit`**: In-workspace file edits are allowed automatically; terminal commands and out-of-workspace access prompt for approval.
 - **`full-auto`**: Opt-in autonomous workflow mode scoped to the workspace; destructive commands remain gated.
+
+Protected paths (`deny_paths` such as `.env`, `*.pem`, `~/.ssh/**`, `~/.aws/**`) are blocked across all modes (with `.env.example`/`.env.sample`/`.env.template` readable), tool outputs redact detected credentials by default (`security.redact_tool_secrets`), and MCP server calls prompt with the server name unless explicitly trusted (`[security] trusted_mcp_servers` or `[security.mcp_servers.<name>] trusted = true`).
 
 Default session token budget is `128,000` (`[agent].max_context_tokens` in config).
 

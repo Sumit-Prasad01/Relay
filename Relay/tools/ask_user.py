@@ -11,19 +11,13 @@ from Relay.tools.base import BaseTool, ToolResult
 
 class AskUserTool(BaseTool):
     name = "ask_user"
-    description = (
-        "Ask the user a clarifying question mid-task (interactive mode only; in headless mode make a reasonable assumption)."
-    )
+    description = "Ask user a clarifying question (interactive mode only)."
     category = "read"
     parameters = {
         "type": "object",
         "properties": {
-            "question": {"type": "string", "description": "Clear, concise question for the user"},
-            "options": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "Optional suggested answer choices",
-            },
+            "question": {"type": "string", "description": "Question"},
+            "options": {"type": "array", "items": {"type": "string"}, "description": "Choices"},
         },
         "required": ["question"],
     }

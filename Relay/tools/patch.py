@@ -299,18 +299,15 @@ def _finalize_file_edit(
 
 class EditFileTool(BaseTool):
     name = "edit_file"
-    description = (
-        "Replace exact text in an existing file (without read_file line-number prefixes). "
-        "old_str must match uniquely unless allow_multi_edit is True."
-    )
+    description = "Replace exact text uniquely unless allow_multi_edit is true (no line prefixes)."
     category = "write"
     parameters = {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Relative file path"},
-            "old_str": {"type": "string", "description": "Exact text to replace (no line numbers)"},
-            "new_str": {"type": "string", "description": "Replacement text"},
-            "allow_multi_edit": {"type": "boolean", "description": "Replace all occurrences", "default": False},
+            "path": {"type": "string", "description": "File path"},
+            "old_str": {"type": "string", "description": "Exact old text"},
+            "new_str": {"type": "string", "description": "New text"},
+            "allow_multi_edit": {"type": "boolean", "description": "Replace all", "default": False},
         },
         "required": ["path", "old_str", "new_str"],
     }
@@ -405,23 +402,20 @@ class EditFileTool(BaseTool):
 
 class MultiEditTool(BaseTool):
     name = "multi_edit"
-    description = (
-        "Atomically apply multiple exact text replacements to one file (all or nothing, "
-        "without read_file line-number prefixes)."
-    )
+    description = "Apply multiple exact edits atomically to one file (no line prefixes)."
     category = "write"
     parameters = {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Relative file path"},
+            "path": {"type": "string", "description": "File path"},
             "edits": {
                 "type": "array",
-                "description": "Ordered list of {old_str, new_str} edits applied atomically",
+                "description": "Ordered edits",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "old_str": {"type": "string", "description": "Exact text to replace"},
-                        "new_str": {"type": "string", "description": "Replacement text"},
+                        "old_str": {"type": "string", "description": "Exact old text"},
+                        "new_str": {"type": "string", "description": "New text"},
                         "allow_multi_edit": {"type": "boolean", "default": False},
                     },
                     "required": ["old_str", "new_str"],
@@ -605,13 +599,13 @@ def _find_subsequence(haystack: list[str], needle: list[str], hint_idx: int = 0)
 
 class ApplyPatchTool(BaseTool):
     name = "apply_patch"
-    description = "Apply a unified diff patch to an existing file (without read_file line numbers)."
+    description = "Apply unified diff patch (no read_file line-number prefixes)."
     category = "write"
     parameters = {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Relative file path"},
-            "patch": {"type": "string", "description": "Unified diff patch (no line-number prefixes)"},
+            "path": {"type": "string", "description": "File path"},
+            "patch": {"type": "string", "description": "Unified diff"},
         },
         "required": ["path", "patch"],
     }

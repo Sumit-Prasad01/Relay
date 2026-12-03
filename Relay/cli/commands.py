@@ -511,7 +511,11 @@ def interactive_session(
             api_key=selected_key,
             debug=debug,
         )
-        perm_manager = PermissionManager(mode=app_ctx.config.permission_mode, workspace_root=app_ctx.workspace_root)
+        perm_manager = PermissionManager(
+            mode=app_ctx.config.permission_mode,
+            workspace_root=app_ctx.workspace_root,
+            security_config=app_ctx.config.security,
+        )
         runtime = AgentRuntime(app_context=app_ctx, permission_manager=perm_manager)
 
         if session_id:
@@ -535,6 +539,8 @@ def interactive_session(
         workspace=str(state.workspace_root),
         session_id=state.session_id,
     )
+    if debug and getattr(getattr(runtime, "mcp_manager", None), "last_schema_warning", None):
+        console.print(f"[{WARNING}]⚠ {runtime.mcp_manager.last_schema_warning}[/{WARNING}]")
 
     prompt_session = PromptSession()
 
@@ -573,7 +579,8 @@ def interactive_session(
                     f"[{ACCENT}]/model[/{ACCENT}]             Switch provider, API key, or model mid-session\n"
                     f"[{ACCENT}]/diff[/{ACCENT}]              Show working tree git diff\n"
                     f"[{ACCENT}]/status[/{ACCENT}]            Show active provider, model, permissions, and stats\n"
-                    f"[{ACCENT}]/permissions [m][/{ACCENT}]   Inspect or switch mode (plan, ask, auto-edit, full-auto)\n"
+                    f"[{ACCENT}]/permissions [..][/{ACCENT}]  Switch mode, list rules (`/permissions list`), or revoke (`/permissions revoke <id>`)\n"
+                    f"[{ACCENT}]/mcp [..][/{ACCENT}]          List or toggle MCP servers (`/mcp list`, `/mcp enable|disable <name>`)\n"
                     f"[{ACCENT}]/execute [file][/{ACCENT}]    Approve and execute a saved plan artifact\n"
                     f"[{ACCENT}]/undo [--force][/{ACCENT}]    Revert the most recent turn's file changes\n"
                     f"[{ACCENT}]/rewind <n>[/{ACCENT}]        Revert file changes and history to before turn n\n"
@@ -683,7 +690,44 @@ def interactive_session(
                 console.print(Panel(status_body, title="Session Status", box=box.ROUNDED, border_style=BORDER, expand=False))
                 continue
             elif cmd == "/permissions":
-                if len(parts) > 1 and parts[1] in ("plan", "ask", "auto-edit", "full-auto"):
+                sub = parts[1].lower() if len(parts) > 1 else ""
+                if sub == "list":
+                    rules = perm_manager.list_rules()
+                    console.print(f"Mode: [bold {ACCENT}]{perm_manager.mode}[/bold {ACCENT}]")
+                    if rules:
+                        console.print(f"[{DIM}]Active allow rules:[/{DIM}]")
+                        for r in rules:
+                            risk_str = f" (risk<={r.baseline_risk})" if r.baseline_risk else ""
+                            console.print(f"  [{ACCENT}]{r.id}[/{ACCENT}] [{r.scope}] {r.pattern}{risk_str}")
+                    else:
+                        console.print(f"[{DIM}]Active allow rules: none[/{DIM}]")
+                    if perm_manager.trusted_mcp_servers:
+                        console.print(f"[{DIM}]Trusted MCP servers: {', '.join(sorted(perm_manager.trusted_mcp_servers))}[/{DIM}]")
+                    else:
+                        console.print(f"[{DIM}]Trusted MCP servers: none (all MCP tools ask by default)[/{DIM}]")
+                elif sub == "revoke":
+                    if len(parts) < 3:
+                        console.print(f"[{WARNING}]Usage: /permissions revoke <rule_id>[/{WARNING}]")
+                        continue
+                    revoked = perm_manager.revoke_rule(parts[2])
+                    if revoked is None:
+                        console.print(f"[{WARNING}]No permission rule found matching '{parts[2]}'.[/{WARNING}]")
+                    else:
+                        app_ctx.session_store.record_approval(
+                            session_id=state.session_id,
+                            action=f"revoke:{revoked.pattern}",
+                            risk=revoked.baseline_risk or "rule",
+                            decision="revoke",
+                            reason=f"User revoked {revoked.scope} rule {revoked.id} via /permissions revoke",
+                            user_scope=revoked.scope,
+                        )
+                        app_ctx.event_store.record_event(
+                            event_type="permission_rule_revoked",
+                            payload={"id": revoked.id, "pattern": revoked.pattern, "scope": revoked.scope},
+                            session_id=state.session_id,
+                        )
+                        console.print(f"[{SUCCESS}]Revoked rule '{revoked.id}' ({revoked.pattern}).[/{SUCCESS}]")
+                elif len(parts) > 1 and parts[1] in ("plan", "ask", "auto-edit", "full-auto"):
                     old_mode = perm_manager.mode
                     new_mode = parts[1]
                     perm_manager.mode = new_mode
@@ -701,7 +745,63 @@ def interactive_session(
                     )
                     console.print(f"[{SUCCESS}]● Permission mode switched to '{new_mode}'.[/{SUCCESS}]")
                 else:
-                    console.print(f"Current mode: [bold {WARNING}]{perm_manager.mode}[/bold {WARNING}]. Use '/permissions [plan|ask|auto-edit|full-auto]' to change.")
+                    console.print(
+                        f"Current mode: [bold {WARNING}]{perm_manager.mode}[/bold {WARNING}]. "
+                        "Use '/permissions [plan|ask|auto-edit|full-auto]', '/permissions list', or '/permissions revoke <id>'."
+                    )
+                continue
+            elif cmd == "/mcp":
+                sub = parts[1].lower() if len(parts) > 1 else "list"
+                mcp_mgr = getattr(runtime, "mcp_manager", None)
+                known_servers = sorted(
+                    set(app_ctx.config.mcp.servers.keys())
+                    | (set(mcp_mgr.servers.keys()) if mcp_mgr is not None else set())
+                    | {
+                        s
+                        for t in runtime.tool_registry.list_tools()
+                        for s in [runtime.tool_registry._mcp_server_for_tool(t.name)]
+                        if s
+                    }
+                )
+                if sub in ("list", ""):
+                    if not known_servers:
+                        console.print(f"[{DIM}]No MCP servers configured or attached.[/{DIM}]")
+                    else:
+                        from Relay.tools.mcp.manager import MCPManager
+
+                        mcp_tok = MCPManager.estimate_mcp_schema_tokens(runtime.tool_registry)
+                        console.print(f"[{DIM}]MCP servers (~{mcp_tok:,} exposed schema tokens):[/{DIM}]")
+                        for srv in known_servers:
+                            enabled = runtime.tool_registry.is_mcp_server_enabled(srv)
+                            trusted = srv in perm_manager.trusted_mcp_servers
+                            tcount = sum(
+                                1
+                                for t in runtime.tool_registry.list_tools()
+                                if runtime.tool_registry._mcp_server_for_tool(t.name) == srv
+                            )
+                            status_lbl = f"[{SUCCESS}]enabled[/{SUCCESS}]" if enabled else f"[{WARNING}]disabled[/{WARNING}]"
+                            trust_lbl = "trusted" if trusted else "untrusted (asks)"
+                            console.print(f"  [{ACCENT}]{srv}[/{ACCENT}] ({status_lbl}, {trust_lbl}, {tcount} tools)")
+                elif sub in ("enable", "disable"):
+                    if len(parts) < 3:
+                        console.print(f"[{WARNING}]Usage: /mcp {sub} <server_name>[/{WARNING}]")
+                        continue
+                    srv_name = parts[2].strip()
+                    if sub == "enable":
+                        runtime.tool_registry.enable_mcp_server(srv_name)
+                        console.print(f"[{SUCCESS}]Enabled MCP server '{srv_name}' for this session.[/{SUCCESS}]")
+                    else:
+                        runtime.tool_registry.disable_mcp_server(srv_name)
+                        console.print(f"[{WARNING}]Disabled MCP server '{srv_name}' for this session.[/{WARNING}]")
+                    app_ctx.event_store.record_event(
+                        event_type=f"mcp_server_{sub}d",
+                        payload={"server": srv_name},
+                        session_id=state.session_id,
+                    )
+                else:
+                    console.print(
+                        f"[{WARNING}]Usage: /mcp [list | enable <server> | disable <server>][/{WARNING}]"
+                    )
                 continue
             elif cmd == "/execute":
                 from Relay.security.permissions import resolve_workspace_path
@@ -1184,6 +1284,7 @@ def ask_command(
         workspace_root=app_ctx.workspace_root,
         allow_rules=allow_rules,
         deny_rules=deny_rules,
+        security_config=app_ctx.config.security,
     )
     runtime = AgentRuntime(app_context=app_ctx, permission_manager=perm_manager)
 

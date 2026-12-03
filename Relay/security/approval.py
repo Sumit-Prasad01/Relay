@@ -14,10 +14,13 @@ from rich.text import Text
 
 from Relay.cli.display import ACCENT, DIM, WARNING, console, pause_active_status
 
-ApprovalActionChoice = Literal["allow", "deny", "instruct"]
+ApprovalActionChoice = Literal["allow", "allow_session", "allow_workspace", "deny", "instruct"]
 
 _HEADLESS_CTX: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar("relay_approval_headless", default=None)
 _SUPPRESS_CONSOLE_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar("relay_approval_suppress_console", default=False)
+_SCOPE_POLICY_CTX: contextvars.ContextVar[tuple[bool, Optional[str]]] = contextvars.ContextVar(
+    "relay_approval_scope_policy", default=(True, None)
+)
 
 
 @dataclass
@@ -27,6 +30,7 @@ class ApprovalResult:
     approved: bool
     action: ApprovalActionChoice = "deny"
     instruction: Optional[str] = None
+    scope: Optional[Literal["session", "workspace"]] = None
 
 
 def _has_running_loop() -> bool:
@@ -53,24 +57,41 @@ class ApprovalHandler:
             _SUPPRESS_CONSOLE_CTX.reset(t2)
 
     @staticmethod
-    def _prompt_dropdown_tty() -> ApprovalActionChoice:
+    @contextmanager
+    def scope_policy(allow_persist: bool = True, suggested_rule: Optional[str] = None) -> Iterator[None]:
+        """Configure whether session/workspace allow choices may be offered for the current prompt."""
+        tok = _SCOPE_POLICY_CTX.set((allow_persist, suggested_rule))
+        try:
+            yield
+        finally:
+            _SCOPE_POLICY_CTX.reset(tok)
+
+    @staticmethod
+    def _prompt_dropdown_tty(
+        allow_persist: bool = True,
+        suggested_rule: Optional[str] = None,
+    ) -> ApprovalActionChoice:
         from prompt_toolkit.formatted_text import HTML
         from prompt_toolkit.shortcuts.choice_input import ChoiceInput
         from Relay.cli.prompts import RELAY_PROMPT_STYLE
 
+        options = [("allow", "Allow once              · Execute this operation")]
+        if allow_persist:
+            rule_hint = suggested_rule or "matching signature"
+            options.append(("allow_session", f"Allow for this session  · {rule_hint}"))
+            options.append(("allow_workspace", "Always allow in workspace · Save to .relay/permissions.toml"))
+        options.append(("deny", "Don't Allow             · Reject and skip this action"))
+        options.append(("instruct", "Tell agent explicitly   · Guide Relay and continue chat"))
+
         in_thread = _has_running_loop()
         selector = ChoiceInput(
             message=HTML("<prompt-label>Action</prompt-label> <prompt-hint>(↑/↓ navigate · Enter select)</prompt-hint>"),
-            options=[
-                ("allow", "Allow                 · Execute this operation"),
-                ("deny", "Don't Allow           · Reject and skip this action"),
-                ("instruct", "Tell agent explicitly · Guide Relay and continue chat"),
-            ],
+            options=options,
             default="allow",
             symbol="❯",
             show_frame=True,
             mouse_support=True,
-            bottom_toolbar=HTML(" <b>↑/↓</b> Move   <b>1-3</b> Quick Pick   <b>Enter</b> Confirm   <b>Ctrl+C</b> Deny "),
+            bottom_toolbar=HTML(" <b>↑/↓</b> Move   <b>Enter</b> Confirm   <b>Ctrl+C</b> Deny "),
             style=RELAY_PROMPT_STYLE,
         )
         return selector._create_application().run(in_thread=in_thread)
@@ -130,14 +151,26 @@ class ApprovalHandler:
                 )
             )
 
+            allow_persist, suggested_rule = _SCOPE_POLICY_CTX.get()
             try:
-                action = ApprovalHandler._prompt_dropdown_tty()
+                action = ApprovalHandler._prompt_dropdown_tty(
+                    allow_persist=allow_persist,
+                    suggested_rule=suggested_rule,
+                )
             except (EOFError, KeyboardInterrupt):
                 action = "deny"
 
             if action == "allow":
-                console.print(f"[{DIM}]✓ Approved: {escape(command_or_path or reason)}[/{DIM}]")
+                console.print(f"[{DIM}]✓ Approved once: {escape(command_or_path or reason)}[/{DIM}]")
                 return ApprovalResult(approved=True, action="allow")
+
+            if action == "allow_session" and allow_persist:
+                console.print(f"[{DIM}]✓ Approved for session: {escape(suggested_rule or command_or_path or reason)}[/{DIM}]")
+                return ApprovalResult(approved=True, action="allow_session", scope="session")
+
+            if action == "allow_workspace" and allow_persist:
+                console.print(f"[{DIM}]✓ Approved in workspace: {escape(suggested_rule or command_or_path or reason)}[/{DIM}]")
+                return ApprovalResult(approved=True, action="allow_workspace", scope="workspace")
 
             if action == "instruct":
                 try:

@@ -14,12 +14,12 @@ from Relay.tools.terminal import build_command_failure_error
 
 class RunTestsTool(BaseTool):
     name = "run_tests"
-    description = "Run the project's detected test suite or a targeted test command."
+    description = "Run detected test suite or specific test command."
     category = "execute"
     parameters = {
         "type": "object",
         "properties": {
-            "command": {"type": "string", "description": "Specific test command to run (e.g. 'pytest tests/test_calc.py')"},
+            "command": {"type": "string", "description": "Test command"},
         },
     }
 

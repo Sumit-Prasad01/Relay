@@ -5,10 +5,14 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import tomllib
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import List, Literal, Optional, Sequence, Tuple
+from typing import Dict, List, Literal, Optional, Sequence, Tuple
 
+from Relay.config.schemas import DEFAULT_DENY_PATHS, SecurityConfig
 from Relay.security.command_policy import CommandPolicy, CommandRisk
 
 PermissionMode = Literal["plan", "ask", "auto-edit", "full-auto"]
@@ -88,8 +92,124 @@ def is_safe_file_glob(file_glob: str) -> bool:
     return ".." not in parts
 
 
+_RISK_LEVEL: Dict[CommandRisk, int] = {
+    CommandRisk.READ_ONLY: 0,
+    CommandRisk.MUTATION: 1,
+    CommandRisk.UNKNOWN: 2,
+    CommandRisk.NETWORK: 3,
+    CommandRisk.DESTRUCTIVE: 4,
+    CommandRisk.PRIVILEGED: 5,
+}
+_SUBCOMMAND_EXES = {"git", "npm", "pnpm", "yarn", "pip", "pip3", "uv", "cargo", "go", "docker", "kubectl"}
+_SAFE_ENV_TEMPLATES = {".env.example", ".env.sample", ".env.template"}
+
+
+@dataclass
+class PermissionRule:
+    """Scoped structural allow rule stored for a session, workspace, or CLI run."""
+
+    id: str
+    pattern: str
+    scope: Literal["session", "workspace", "cli"]
+    baseline_risk: Optional[str] = None
+    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+
+def _match_path_pattern(path_posix: str, name: str, rel_posix: Optional[str], pattern: str) -> bool:
+    pat = pattern.strip().replace("\\", "/")
+    if not pat:
+        return False
+    if pat.startswith("~"):
+        expanded = Path(pat).expanduser().as_posix()
+        pat_low = expanded.lower()
+        target_low = path_posix.lower()
+        if pat_low.endswith("/**"):
+            prefix = pat_low[:-3].rstrip("/")
+            return target_low == prefix or target_low.startswith(prefix + "/")
+        return fnmatch.fnmatch(target_low, pat_low)
+
+    pat_low = pat.lower()
+    if rel_posix is not None:
+        rel_low = rel_posix.lower()
+        if fnmatch.fnmatch(rel_low, pat_low):
+            return True
+        if pat_low.startswith("**/") and fnmatch.fnmatch(rel_low, pat_low[3:]):
+            return True
+        if pat_low.startswith("**/") and pat_low.endswith("/**"):
+            mid = pat_low[3:-3].strip("/")
+            if f"/{mid}/" in f"/{rel_low}/":
+                return True
+
+    if "/" not in pat_low and fnmatch.fnmatch(name.lower(), pat_low):
+        return True
+    if pat_low.startswith("**/") and "/" not in pat_low[3:] and fnmatch.fnmatch(name.lower(), pat_low[3:]):
+        return True
+    if fnmatch.fnmatch(path_posix.lower(), pat_low):
+        return True
+    return False
+
+
+def is_path_denied(
+    target: Path | str,
+    workspace_root: Path,
+    deny_patterns: Optional[Sequence[str]] = None,
+) -> Optional[str]:
+    """Return matching deny pattern if target (or its resolved symlink target) matches any secret/deny rule."""
+    patterns = list(DEFAULT_DENY_PATHS) if deny_patterns is None else list(deny_patterns)
+    if not patterns:
+        return None
+
+    ws = workspace_root.resolve()
+    raw_str = str(target).strip()
+    if not raw_str:
+        return None
+    if raw_str.startswith("~"):
+        cand_path = Path(raw_str).expanduser()
+    else:
+        p = Path(raw_str)
+        cand_path = p if p.is_absolute() else (ws / p)
+
+    candidates: List[Path] = [cand_path]
+    try:
+        resolved = cand_path.resolve()
+        if resolved != cand_path:
+            candidates.append(resolved)
+    except Exception:
+        pass
+
+    for cand in candidates:
+        name = cand.name.lower()
+        if name in _SAFE_ENV_TEMPLATES and name not in {p.lower() for p in patterns}:
+            continue
+        cand_posix = cand.as_posix()
+        rel_posix: Optional[str] = None
+        try:
+            rel_posix = cand.relative_to(ws).as_posix()
+        except Exception:
+            try:
+                rel_posix = cand.resolve().relative_to(ws).as_posix()
+            except Exception:
+                rel_posix = None
+        for pat in patterns:
+            if _match_path_pattern(cand_posix, cand.name, rel_posix, pat):
+                return pat
+    return None
+
+
+def _extract_mcp_server(tool_name: str) -> Optional[str]:
+    if not tool_name.startswith("mcp__"):
+        return None
+    parts = tool_name.split("__", 2)
+    return parts[1] if len(parts) >= 3 and parts[1] else "unknown"
+
+
+def _toml_quote(val: str) -> str:
+    escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
 class PermissionManager:
-    """Authoritative gatekeeper evaluating tool operations against policy and active mode."""
+    """Authoritative gatekeeper evaluating tool operations against policy, scopes, deny paths, and MCP trust."""
 
     def __init__(
         self,
@@ -97,11 +217,193 @@ class PermissionManager:
         mode: PermissionMode = "ask",
         allow_rules: Optional[Sequence[str]] = None,
         deny_rules: Optional[Sequence[str]] = None,
+        deny_paths: Optional[Sequence[str]] = None,
+        trusted_mcp_servers: Optional[Sequence[str]] = None,
+        security_config: Optional[SecurityConfig] = None,
+        load_persisted_rules: bool = True,
     ):
         self.workspace_root = workspace_root.resolve()
         self.mode: PermissionMode = mode
-        self.allow_rules: List[str] = [r.strip() for r in (allow_rules or []) if r and r.strip()]
+        self.security_config = security_config
+        self.cli_allow_rules: List[PermissionRule] = [
+            PermissionRule(id=f"c{i + 1}", pattern=r.strip(), scope="cli")
+            for i, r in enumerate(allow_rules or [])
+            if r and r.strip()
+        ]
         self.deny_rules: List[str] = [r.strip() for r in (deny_rules or []) if r and r.strip()]
+        self.deny_paths: List[str] = (
+            [str(p).strip() for p in deny_paths if str(p).strip()]
+            if deny_paths is not None
+            else (security_config.effective_deny_paths() if security_config is not None else list(DEFAULT_DENY_PATHS))
+        )
+        trusted: set[str] = {s.strip() for s in (trusted_mcp_servers or []) if s and s.strip()}
+        if security_config is not None:
+            trusted.update(s.strip() for s in security_config.trusted_mcp_servers if s and s.strip())
+            trusted.update(name for name, cfg in security_config.mcp_servers.items() if cfg.trusted)
+        self.trusted_mcp_servers: set[str] = trusted
+
+        self.session_rules: List[PermissionRule] = []
+        self.workspace_rules: List[PermissionRule] = []
+        self._rule_seq = 0
+        if load_persisted_rules:
+            self.load_workspace_rules()
+
+    @property
+    def allow_rules(self) -> List[str]:
+        return [r.pattern for r in self.list_rules()]
+
+    @property
+    def permissions_file(self) -> Path:
+        return self.workspace_root / ".relay" / "permissions.toml"
+
+    def load_workspace_rules(self) -> None:
+        """Load persisted workspace allow rules from .relay/permissions.toml."""
+        self.workspace_rules.clear()
+        p_file = self.permissions_file
+        if not p_file.is_file():
+            return
+        try:
+            data = tomllib.loads(p_file.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        for idx, item in enumerate(data.get("rules") or [], start=1):
+            if not isinstance(item, dict):
+                continue
+            pat = str(item.get("pattern") or "").strip()
+            if not pat or not self.is_persistable_pattern(pat):
+                continue
+            self.workspace_rules.append(
+                PermissionRule(
+                    id=str(item.get("id") or f"w{idx}"),
+                    pattern=pat,
+                    scope="workspace",
+                    baseline_risk=item.get("baseline_risk"),
+                    created_at=str(item.get("created_at") or ""),
+                )
+            )
+
+    def save_workspace_rules(self) -> None:
+        """Persist workspace-scoped allow rules to .relay/permissions.toml."""
+        p_file = self.permissions_file
+        p_file.parent.mkdir(parents=True, exist_ok=True)
+        lines = ["# Persisted workspace permission rules (managed by Relay)", ""]
+        for r in self.workspace_rules:
+            lines.append("[[rules]]")
+            lines.append(f"id = {_toml_quote(r.id)}")
+            lines.append(f"pattern = {_toml_quote(r.pattern)}")
+            lines.append('scope = "workspace"')
+            if r.baseline_risk:
+                lines.append(f"baseline_risk = {_toml_quote(r.baseline_risk)}")
+            if r.created_at:
+                lines.append(f"created_at = {_toml_quote(r.created_at)}")
+            lines.append("")
+        p_file.write_text("\n".join(lines), encoding="utf-8")
+
+    def list_rules(self) -> List[PermissionRule]:
+        """Return all active allow rules across CLI, session, and workspace scopes."""
+        return [*self.cli_allow_rules, *self.session_rules, *self.workspace_rules]
+
+    def is_persistable_pattern(self, pattern: str) -> bool:
+        """Reject persisting destructive, privileged, or deny-path rules."""
+        spec = (pattern or "").strip()
+        if not spec:
+            return False
+        if ":" in spec:
+            prefix, target = spec.split(":", 1)
+            p_low = prefix.strip().lower()
+            t_str = target.strip()
+            if p_low in ("run_command", "run_tests"):
+                risk, _ = CommandPolicy.classify(t_str.replace("*", "safe_arg"))
+                if risk in (CommandRisk.DESTRUCTIVE, CommandRisk.PRIVILEGED):
+                    return False
+            elif p_low in ("read_file", "write_file", "edit_file", "multi_edit", "apply_patch"):
+                if is_path_denied(t_str, self.workspace_root, self.deny_paths):
+                    return False
+        return True
+
+    def derive_rule_signature(
+        self,
+        tool_name: str,
+        category: str,
+        arguments: dict,
+        tainted: bool = False,
+    ) -> Tuple[bool, Optional[str], Optional[str]]:
+        """Compute canonical allow-rule signature and whether persistence is permitted."""
+        if tainted:
+            return False, None, None
+
+        if tool_name in ("run_command", "run_tests"):
+            cmd = str(arguments.get("command") or ("pytest" if tool_name == "run_tests" else ""))
+            risk, segments = CommandPolicy.classify(cmd)
+            if risk in (CommandRisk.DESTRUCTIVE, CommandRisk.PRIVILEGED) or not segments or len(segments) > 1:
+                return False, None, risk.value
+            tokens = CommandPolicy._tokenize(segments[0])
+            core, _ = CommandPolicy._strip_env_and_wrappers(tokens)
+            if not core:
+                return False, None, risk.value
+            exe = core[0].lower()
+            if exe in _SUBCOMMAND_EXES and len(core) >= 2 and not core[1].startswith("-"):
+                sig = f"{tool_name}:{core[0]} {core[1]} *" if len(core) > 2 else f"{tool_name}:{core[0]} {core[1]}"
+            else:
+                sig = f"{tool_name}:{core[0]} *" if len(core) > 1 else f"{tool_name}:{core[0]}"
+            return True, sig, risk.value
+
+        if tool_name.startswith("mcp__"):
+            return True, f"tool:{tool_name}", "mcp"
+
+        path_arg = arguments.get("path") or arguments.get("file")
+        if path_arg is not None and str(path_arg).strip():
+            ok, resolved, _ = resolve_workspace_path(self.workspace_root, str(path_arg))
+            if not ok or resolved is None:
+                return False, None, None
+            if is_path_denied(resolved, self.workspace_root, self.deny_paths):
+                return False, None, None
+            rel = resolved.relative_to(self.workspace_root).as_posix()
+            return True, f"{tool_name}:{rel}", category
+
+        return False, None, None
+
+    def add_scoped_rule(
+        self,
+        pattern: str,
+        scope: Literal["session", "workspace"],
+        baseline_risk: Optional[str] = None,
+    ) -> Optional[PermissionRule]:
+        """Register a session or persisted workspace allow rule after safety verification."""
+        if not self.is_persistable_pattern(pattern):
+            return None
+        target_list = self.workspace_rules if scope == "workspace" else self.session_rules
+        for existing in target_list:
+            if existing.pattern == pattern:
+                return existing
+        self._rule_seq += 1
+        prefix = "w" if scope == "workspace" else "s"
+        existing_ids = {r.id for r in self.list_rules()}
+        idx = self._rule_seq
+        while f"{prefix}{idx}" in existing_ids:
+            idx += 1
+        rule = PermissionRule(
+            id=f"{prefix}{idx}",
+            pattern=pattern,
+            scope=scope,
+            baseline_risk=baseline_risk,
+        )
+        target_list.append(rule)
+        if scope == "workspace":
+            self.save_workspace_rules()
+        return rule
+
+    def revoke_rule(self, identifier: str) -> Optional[PermissionRule]:
+        """Revoke a session or workspace rule by ID or exact pattern."""
+        target = identifier.strip()
+        for lst, is_ws in ((self.session_rules, False), (self.workspace_rules, True)):
+            for idx, r in enumerate(lst):
+                if r.id == target or r.pattern == target:
+                    removed = lst.pop(idx)
+                    if is_ws:
+                        self.save_workspace_rules()
+                    return removed
+        return None
 
     def _matches_single_command_pattern(self, segment: str, pattern: str) -> bool:
         """Structurally match a parsed command segment against an argv/prefix pattern."""
@@ -113,7 +415,15 @@ class PermissionManager:
         pat = pattern.strip().lower()
         return fnmatch.fnmatch(canonical, pat) or canonical == pat
 
-    def _matches_rule(self, rule: str, tool_name: str, category: str, arguments: dict, is_allow: bool) -> bool:
+    def _matches_rule(
+        self,
+        rule: str,
+        tool_name: str,
+        category: str,
+        arguments: dict,
+        is_allow: bool,
+        baseline_risk: Optional[str] = None,
+    ) -> bool:
         """Evaluate whether a structural allow/deny rule matches the tool invocation."""
         spec = rule.strip()
         if not spec:
@@ -138,6 +448,14 @@ class PermissionManager:
             seg_ops = CommandPolicy.split_command_with_ops(cmd)
             if not seg_ops:
                 return False
+            if is_allow and baseline_risk:
+                try:
+                    base_enum = CommandRisk(baseline_risk)
+                    curr_risk, _ = CommandPolicy.classify(cmd)
+                    if _RISK_LEVEL[curr_risk] > _RISK_LEVEL[base_enum]:
+                        return False
+                except ValueError:
+                    pass
             segments = [seg for seg, _ in seg_ops]
             if is_allow:
                 # For allow rules, EVERY segment in a compound command must satisfy the pattern
@@ -173,16 +491,33 @@ class PermissionManager:
         """Determine whether tool invocation is allowed, needs human approval, or is denied."""
         action, reason = self._evaluate_base_policy(tool_name, category, arguments, tainted=tainted)
 
-        # Explicit deny rules win over base policy and allow rules (after structural checks)
+        # Explicit deny_paths & deny_rules win across ALL modes (including full-auto)
+        if action != PermissionAction.DENY:
+            path_arg = arguments.get("path") or arguments.get("file")
+            if path_arg is not None and str(path_arg).strip():
+                matched_deny_path = is_path_denied(str(path_arg), self.workspace_root, self.deny_paths)
+                if matched_deny_path:
+                    return (
+                        PermissionAction.DENY,
+                        f"Access denied: '{path_arg}' matches protected deny rule '{matched_deny_path}'.",
+                    )
+
         if action != PermissionAction.DENY and self.deny_rules:
             for rule in self.deny_rules:
                 if self._matches_rule(rule, tool_name, category, arguments, is_allow=False):
                     return PermissionAction.DENY, f"Blocked by explicit deny rule '{rule}'."
 
-        # Explicit allow rules promote ASK -> ALLOW when session is untainted
-        if action == PermissionAction.ASK and not tainted and self.allow_rules:
-            for rule in self.allow_rules:
-                if self._matches_rule(rule, tool_name, category, arguments, is_allow=True):
+        # Explicit allow rules (CLI, session, workspace) promote ASK -> ALLOW when session is untainted
+        if action == PermissionAction.ASK and not tainted:
+            for rule_obj in self.list_rules():
+                if self._matches_rule(
+                    rule_obj.pattern,
+                    tool_name,
+                    category,
+                    arguments,
+                    is_allow=True,
+                    baseline_risk=rule_obj.baseline_risk,
+                ):
                     return PermissionAction.ALLOW, None
 
         return action, reason
@@ -213,9 +548,21 @@ class PermissionManager:
             if not is_safe_file_glob(str(glob_arg)):
                 return PermissionAction.DENY, f"Path traversal blocked: unsafe file_glob '{glob_arg}'."
 
-        # 3. Untrusted MCP or network-class tools under taint require explicit approval
-        if tainted and tool_name.startswith("mcp__"):
-            return PermissionAction.ASK, f"Tainted session: MCP tool '{tool_name}' requires explicit approval."
+        # 3. MCP trust policy (default all untrusted MCP servers to ASK regardless of mode;
+        # even trusted MCP servers still require ASK when session is tainted)
+        if tool_name.startswith("mcp__"):
+            srv = _extract_mcp_server(tool_name)
+            if tainted:
+                return (
+                    PermissionAction.ASK,
+                    f"Tainted session: MCP server '{srv}' tool '{tool_name}' requires explicit approval.",
+                )
+            if srv not in self.trusted_mcp_servers:
+                return (
+                    PermissionAction.ASK,
+                    f"MCP server '{srv}' is not marked trusted; approve '{tool_name}'?",
+                )
+
         if category == "network":
             if self.mode == "full-auto" and not tainted:
                 return PermissionAction.ALLOW, None

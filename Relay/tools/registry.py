@@ -1,7 +1,7 @@
 """Tool registry and dispatcher with permission gates and audit logging (Section 7.5 & 8)."""
 
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set
 
 from Relay.providers.base import ToolDefinition
 from Relay.security.approval import ApprovalHandler
@@ -100,6 +100,26 @@ class ToolRegistry:
     def __init__(self, permission_manager: Optional[PermissionManager] = None):
         self._tools: Dict[str, BaseTool] = {}
         self.permission_manager = permission_manager
+        self._disabled_mcp_servers: Set[str] = set()
+
+    @staticmethod
+    def _mcp_server_for_tool(name: str) -> Optional[str]:
+        if not name.startswith("mcp__"):
+            return None
+        parts = name.split("__", 2)
+        return parts[1] if len(parts) >= 3 else None
+
+    def disable_mcp_server(self, server_name: str) -> None:
+        srv = (server_name or "").strip()
+        if srv:
+            self._disabled_mcp_servers.add(srv)
+
+    def enable_mcp_server(self, server_name: str) -> None:
+        srv = (server_name or "").strip()
+        self._disabled_mcp_servers.discard(srv)
+
+    def is_mcp_server_enabled(self, server_name: str) -> bool:
+        return (server_name or "").strip() not in self._disabled_mcp_servers
 
     def register(self, tool: BaseTool) -> None:
         self._tools[tool.name] = tool
@@ -110,15 +130,42 @@ class ToolRegistry:
     def list_tools(self) -> List[BaseTool]:
         return sorted(self._tools.values(), key=lambda t: t.name)
 
-    def get_schemas(self) -> List[ToolDefinition]:
-        """Convert registered tools to provider ToolDefinitions in deterministic name order."""
+    def get_exposed_tools(
+        self,
+        permission_mode: Optional[str] = None,
+        allowed_tools: Optional[Iterable[str]] = None,
+    ) -> List[BaseTool]:
+        """Return active tools filtered by permission mode, role allowlist, and MCP server toggles."""
+        eff_mode = permission_mode or (self.permission_manager.mode if self.permission_manager is not None else None)
+        allowed_set = set(allowed_tools) if allowed_tools is not None else None
+        exposed: List[BaseTool] = []
+        for t in self.list_tools():
+            if eff_mode == "plan" and t.category != "read":
+                continue
+            if allowed_set is not None and t.name not in allowed_set:
+                continue
+            mcp_srv = self._mcp_server_for_tool(t.name)
+            if mcp_srv and mcp_srv in self._disabled_mcp_servers:
+                continue
+            exposed.append(t)
+        return exposed
+
+    def get_schemas(
+        self,
+        permission_mode: Optional[str] = None,
+        allowed_tools: Optional[Iterable[str]] = None,
+    ) -> List[ToolDefinition]:
+        """Convert exposed tools to provider ToolDefinitions in deterministic name order."""
         return [
             ToolDefinition(
                 name=t.name,
                 description=t.description,
                 parameters=t.parameters,
             )
-            for t in self.list_tools()
+            for t in self.get_exposed_tools(
+                permission_mode=permission_mode,
+                allowed_tools=allowed_tools,
+            )
         ]
 
     def execute(self, name: str, arguments: Dict[str, Any], context: Any) -> ToolResult:
@@ -130,6 +177,14 @@ class ToolRegistry:
                 code="tool_not_found",
                 message=f"Unknown tool '{name}'. Available: {', '.join(sorted(self._tools.keys()))}.",
                 hint="Call only tools declared in your active tool schemas.",
+            )
+        mcp_srv = self._mcp_server_for_tool(name)
+        if mcp_srv and mcp_srv in self._disabled_mcp_servers:
+            return ToolResult.failure(
+                code="permission_denied",
+                message=f"MCP server '{mcp_srv}' is disabled for this session.",
+                hint=f"Enable it with '/mcp enable {mcp_srv}' before invoking '{name}'.",
+                content=f"Blocked by policy: MCP server '{mcp_srv}' is disabled.",
             )
 
         # 0. Strict argument schema validation
@@ -160,15 +215,63 @@ class ToolRegistry:
                 )
             if action == PermissionAction.ASK:
                 target = arguments.get("command") or arguments.get("path")
-                decision = ApprovalHandler.request_approval(reason or f"Approve {name}", target)
+                if name.startswith("mcp__") and not target:
+                    parts = name.split("__", 2)
+                    srv = parts[1] if len(parts) >= 3 else "unknown"
+                    target = f"mcp_server={srv}"
+                can_persist, rule_sig, baseline_risk = self.permission_manager.derive_rule_signature(
+                    tool_name=name,
+                    category=tool.category,
+                    arguments=arguments,
+                    tainted=tainted,
+                )
+                with ApprovalHandler.scope_policy(allow_persist=can_persist, suggested_rule=rule_sig):
+                    decision = ApprovalHandler.request_approval(reason or f"Approve {name}", target)
                 if isinstance(decision, bool):
                     approved = decision
                     decision_action = "allow" if approved else "deny"
+                    decision_scope = None
                     instruction = None
                 else:
                     approved = decision.approved
                     decision_action = decision.action
+                    decision_scope = decision.scope
                     instruction = decision.instruction
+
+                if approved and (
+                    decision_action in ("allow_session", "allow_workspace")
+                    or decision_scope in ("session", "workspace")
+                ):
+                    eff_scope = decision_scope or ("workspace" if decision_action == "allow_workspace" else "session")
+                    if can_persist and rule_sig:
+                        added = self.permission_manager.add_scoped_rule(
+                            rule_sig,
+                            scope=eff_scope,  # type: ignore[arg-type]
+                            baseline_risk=baseline_risk,
+                        )
+                        sess_store = getattr(context, "session_store", None)
+                        sess_id = getattr(context, "session_id", None)
+                        ev_store = getattr(context, "event_store", None)
+                        if added and sess_store is not None and sess_id:
+                            sess_store.record_approval(
+                                session_id=sess_id,
+                                action=added.pattern,
+                                risk=baseline_risk or tool.category,
+                                decision="allow",
+                                reason=reason or f"Approved {name}",
+                                user_scope=added.scope,
+                            )
+                        if added and ev_store is not None and sess_id:
+                            ev_store.record_event(
+                                event_type="permission_rule_added",
+                                payload={
+                                    "id": added.id,
+                                    "pattern": added.pattern,
+                                    "scope": added.scope,
+                                    "baseline_risk": added.baseline_risk,
+                                },
+                                session_id=sess_id,
+                            )
 
                 if not approved:
                     if decision_action == "instruct" and instruction:
@@ -194,9 +297,10 @@ class ToolRegistry:
             result = tool.run(arguments, context)
             duration_ms = int((time.time() - start_time) * 1000)
             result.duration_ms = duration_ms
-            result.content = redact_secrets(result.content)
-            if result.raw_content is not None:
-                result.raw_content = redact_secrets(result.raw_content)
+            if getattr(context, "redact_tool_secrets", True):
+                result.content = redact_secrets(result.content)
+                if result.raw_content is not None:
+                    result.raw_content = redact_secrets(result.raw_content)
             return result
         except Exception as e:
             duration_ms = int((time.time() - start_time) * 1000)
@@ -218,6 +322,7 @@ def create_default_registry(
     from Relay.tools.git import GitBranchTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool
     from Relay.tools.patch import ApplyPatchTool, EditFileTool, MultiEditTool
     from Relay.tools.search import SearchCodeTool
+    from Relay.tools.skills import LoadSkillTool
     from Relay.tools.terminal import RunCommandTool
     from Relay.tools.tests import RunTestsTool
     from Relay.tools.todo import TodoWriteTool
@@ -232,6 +337,7 @@ def create_default_registry(
         MultiEditTool,
         ApplyPatchTool,
         SearchCodeTool,
+        LoadSkillTool,
         RunCommandTool,
         RunTestsTool,
         GitStatusTool,

@@ -352,6 +352,12 @@ The `CommandPolicy` engine classifies shell commands using lexical parsing rathe
 | **Linux** | Bubblewrap (`bwrap`) Namespaces | Unshared network namespace (`--unshare-net`), read-only root mounts, isolated `/tmp`, restricted writable workspace. |
 | **macOS** | Seatbelt Sandbox Profiles (`sandbox-exec`) | Fine-grained Seatbelt profiles blocking unrequested file writes and outbound network sockets. |
 
+### 6.4 Scoped Approvals, Deny Rules & Secret Redaction
+
+- **Approval Scopes**: Interactive prompts offer **Allow for this session** and **Always allow in this workspace** (persisted to `.relay/permissions.toml`) using structural tool/command signatures (`PermissionManager.derive_rule_signature`). Rules record a `baseline_risk` ceiling so flag/compound risk escalations (e.g., `find src` vs `find src -delete`, `sed -n` vs `sed -i`, `pytest` vs `pytest && curl`) re-trigger approval, and `DESTRUCTIVE` / `PRIVILEGED` commands or protected paths cannot be persisted.
+- **Explicit Deny Paths & Symlink Safety**: `SecurityConfig.deny_paths` blocks sensitive paths (`.env`, `.env.*`, `**/*.pem`, `~/.ssh/**`, `~/.aws/**`, excluding `.env.example`/`.env.sample`/`.env.template`) across all modes including `full-auto`, resolving symlinks in both `PermissionManager`, `read_file`, and `search_code`.
+- **Tool Output Redaction**: `SecurityConfig.redact_tool_secrets` passes tool outputs and file search results through `redact_secrets` before persistence or model exposure.
+
 ---
 
 ## 7. Context Engineering & Compaction Engine
@@ -440,7 +446,9 @@ Relay includes 15 first-party engineering tools registered in `create_default_re
 Relay acts as an MCP host via `Relay/tools/mcp`:
 - **Stdio Transport**: Connects to external MCP servers running as child processes.
 - **Dynamic Namespacing**: Discovered tools are namespaced (`mcp__<server_name>__<tool_name>`) to avoid collisions with built-in tools.
-- **Unified Security Gating**: MCP tools are subject to the same `PermissionManager` policies as built-in tools.
+- **Per-Server MCP Trust & Gating**: All `mcp__<server>__<tool>` calls default to `ASK` across every permission mode (`ask`, `auto-edit`, `full-auto`) unless explicitly trusted via `trusted_mcp_servers` or `[security.mcp_servers.<name>] trusted = true`. Even trusted MCP outputs are wrapped as untrusted for session taint tracking and audited through `PermissionManager`.
+- **Permission & Role-Scoped Exposure**: `ToolRegistry.get_schemas()` omits non-read-only tools in `plan` mode, honors subagent `allowed_tools`, supports per-session `[mcp.servers.<name>] enabled` / `/mcp enable|disable <name>` toggles, and warns under `--debug` when exposed MCP schemas exceed `mcp.schema_warn_threshold_tokens` (`3,000` default).
+- **Metadata-Only Skills Injection**: `SkillManager` injects only skill names and one-line descriptions into `<skills>` (bounded by `context.max_skills_tokens`), loading full instructions on demand via `load_skill` or explicit user references (`@name`, `/name`, `$name`).
 
 ---
 

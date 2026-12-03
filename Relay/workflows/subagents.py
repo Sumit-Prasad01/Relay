@@ -1,11 +1,10 @@
 """Specialist subagents with bounded scopes and non-escalating permissions (Section 11.4)."""
 
-import json
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, List, Optional
 
 from Relay.agent.messages import assistant_message, tool_result_message, user_message
-from Relay.providers.base import LLMProvider, ModelMessage, ModelRequest, ToolCall
+from Relay.providers.base import LLMProvider, ModelMessage, ModelRequest
 from Relay.security.permissions import PermissionManager
 from Relay.tools.registry import ToolRegistry
 
@@ -57,7 +56,7 @@ class SpecialistSubagent:
             ModelMessage(role="system", content=self.system_prompt),
             user_message(task),
         ]
-        tool_schemas = self.scoped_registry.get_schemas()
+        tool_schemas = self.scoped_registry.get_schemas(allowed_tools=self.allowed_tools)
         total_tool_calls = 0
         findings: List[str] = []
 
