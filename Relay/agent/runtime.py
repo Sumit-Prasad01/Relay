@@ -428,13 +428,7 @@ class AgentRuntime:
         return report
 
     def summarize_changes(self, state: AgentState) -> Dict[str, Any]:
-        """Summarize modifications, commands, denials, safety ref, cost, and resource usage for a completed task."""
-        est_cost = self.config.estimate_cost_usd(
-            state.model_name,
-            state.prompt_tokens_used,
-            state.completion_tokens_used,
-            state.cached_tokens_used,
-        )
+        """Summarize modifications, commands, denials, safety ref, and resource usage for a completed task."""
         return {
             "session_id": state.session_id,
             "turns": state.turn_count,
@@ -452,7 +446,6 @@ class AgentRuntime:
                 "turn_spend": state.turn_spend_tokens,
                 "subagent_total": state.subagent_total_tokens_used,
             },
-            "estimated_cost_usd": est_cost,
             "finish_reason": state.finish_reason,
             "diff": self.get_diff(),
         }

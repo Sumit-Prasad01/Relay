@@ -1025,12 +1025,6 @@ class AgentLoop:
                 cache_ratio = round(
                     (turn_cached_tokens / turn_prompt_tokens) * 100.0, 1
                 ) if turn_prompt_tokens > 0 else 0.0
-                est_cost = self.config.estimate_cost_usd(
-                    state.model_name,
-                    state.prompt_tokens_used,
-                    state.completion_tokens_used,
-                    state.cached_tokens_used,
-                )
                 turn_summary = {
                     "turn": state.turn_count,
                     "iterations": turn_iter,
@@ -1045,7 +1039,6 @@ class AgentLoop:
                     "cache_ratio": cache_ratio,
                     "elapsed_ms": elapsed_ms,
                     "subagent_tokens": state.subagent_total_tokens_used,
-                    "estimated_cost_usd": est_cost,
                 }
                 _record_trace(
                     "stop",

@@ -1,8 +1,8 @@
-"""Trace inspection, permission explanation, and cost formatting utilities (Harness Phase 9)."""
+"""Trace inspection and permission explanation utilities (Harness Phase 9)."""
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from rich import box
 from rich.markup import escape
@@ -54,7 +54,6 @@ def _summarize_trace_event(event: Dict[str, Any]) -> str:
 def build_trace_report(
     session_data: Dict[str, Any],
     events: List[Dict[str, Any]],
-    estimate_cost_fn: Optional[Callable[[str, int, int, int], Optional[float]]] = None,
 ) -> Dict[str, Any]:
     """Build a normalized JSON-serializable trace report from persisted session events."""
     timeline: List[Dict[str, Any]] = []
@@ -112,11 +111,6 @@ def build_trace_report(
         )
 
     model_id = str(session_data.get("model") or "")
-    est_cost = (
-        estimate_cost_fn(model_id, prompt_toks, comp_toks, cached_toks)
-        if estimate_cost_fn is not None and model_id
-        else None
-    )
 
     return {
         "session_id": session_data.get("id", ""),
@@ -135,7 +129,6 @@ def build_trace_report(
             "completion_tokens": comp_toks,
             "cached_tokens": cached_toks,
             "total_tokens": prompt_toks + comp_toks,
-            "estimated_cost_usd": est_cost,
             "stop_reason": stop_reason or "completed",
             "last_permission_decision": last_perm,
         },
@@ -176,12 +169,11 @@ def render_trace_timeline(report: Dict[str, Any], target_console: Optional[Any] 
 
     out.print(table)
     s = report.get("summary") or {}
-    cost_str = f" · est_cost=${s['estimated_cost_usd']:.4f}" if s.get("estimated_cost_usd") is not None else ""
     out.print(
         f"[{DIM}]Summary:[/{DIM}] model_reqs={s.get('model_requests', 0)} · tools={s.get('tool_calls', 0)} · "
         f"perms={s.get('permission_decisions', 0)} · retries={s.get('retries', 0)} · "
-        f"tokens={s.get('total_tokens', 0):,} (in={s.get('prompt_tokens', 0):,}, out={s.get('completion_tokens', 0):,}, cached={s.get('cached_tokens', 0):,})"
-        f"{cost_str} · stop={s.get('stop_reason', 'completed')}"
+        f"tokens={s.get('total_tokens', 0):,} (in={s.get('prompt_tokens', 0):,}, out={s.get('completion_tokens', 0):,}, cached={s.get('cached_tokens', 0):,}) · "
+        f"stop={s.get('stop_reason', 'completed')}"
     )
 
 

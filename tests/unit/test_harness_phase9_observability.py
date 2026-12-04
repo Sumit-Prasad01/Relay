@@ -1,4 +1,4 @@
-"""Tests for Harness Phase 9: Observability, trace timeline, decision explanations, log hygiene, and pricing."""
+"""Tests for Harness Phase 9: Observability, trace timeline, decision explanations, and log hygiene."""
 
 from __future__ import annotations
 
@@ -339,52 +339,3 @@ async def test_secret_leak_prevention_across_all_persisted_artifacts(tmp_path: P
     assert fake_openai not in cassette_text
     assert "payload123" not in cassette_text
     assert "ant-secret-key-999999" not in cassette_text
-
-
-def test_optional_pricing_config_calculates_cost_and_renders_status(tmp_path: Path):
-    """[pricing] estimates USD cost when configured and returns None when unconfigured."""
-    cfg_empty = load_config(workspace_root=tmp_path)
-    assert cfg_empty.estimate_cost_usd("gpt-4o", 1_000_000, 500_000) is None
-
-    (tmp_path / "relay.toml").write_text(
-        '[pricing."gpt-4o"]\n'
-        "input_per_million = 2.5\n"
-        "output_per_million = 10.0\n"
-        "cached_per_million = 1.25\n",
-        encoding="utf-8",
-    )
-    cfg = load_config(workspace_root=tmp_path)
-    cost = cfg.estimate_cost_usd(
-        model="gpt-4o",
-        prompt_tokens=1_000_000,
-        completion_tokens=500_000,
-        cached_tokens=200_000,
-    )
-    # non_cached = 800k @ $2.5/M = $2.00; cached = 200k @ $1.25/M = $0.25; out = 500k @ $10/M = $5.00 => $7.25
-    assert cost == pytest.approx(7.25, rel=1e-6)
-
-    report = build_trace_report(
-        {"id": "sess_cost", "provider": "openai", "model": "gpt-4o"},
-        [
-            {
-                "id": "1",
-                "seq": 1,
-                "event_type": "model_response",
-                "correlation_id": "turn_1",
-                "parent_correlation_id": None,
-                "created_at": "2026-01-01T00:00:00Z",
-                "payload": {
-                    "finish_reason": "stop",
-                    "prompt_tokens": 1_000_000,
-                    "completion_tokens": 500_000,
-                    "cached_tokens": 200_000,
-                },
-            }
-        ],
-        estimate_cost_fn=cfg.estimate_cost_usd,
-    )
-    assert report["summary"]["estimated_cost_usd"] == pytest.approx(7.25, rel=1e-6)
-
-    buf = StringIO()
-    render_trace_timeline(report, target_console=Console(file=buf, force_terminal=False, width=120))
-    assert "$7.25" in buf.getvalue()

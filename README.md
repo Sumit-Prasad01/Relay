@@ -69,7 +69,7 @@ Inside an interactive `relay` session:
 - `/help` — Show all interactive commands
 - `/model` — Switch provider, API key, or model mid-session (also supports `/model <model>`, `/model <provider>`, or `/model <provider> <model>`)
 - `/diff` — Show working tree unified git diff
-- `/status` — Show active provider, model, permission mode, modified files, last permission decision, background processes, and token/optional USD cost usage
+- `/status` — Show active provider, model, permission mode, modified files, last permission decision, background processes, and token usage
 - `/trace [--json]` — Inspect the chronological execution trace (`seq`, `correlation_id`, subagent `parent_correlation_id`, retries, compactions, tool outcomes)
 - `/why` — Explain why the last permission decision was allowed, prompted, or denied (including rule/policy/taint details)
 - `/permissions [mode|list|revoke <id>]` — Switch permission mode (`plan`, `ask`, `auto-edit`, `full-auto`), list active scoped rules & trusted MCP servers, or revoke a rule
@@ -139,7 +139,7 @@ Relay resolves configuration in strict precedence order:
 
 Protected paths (`deny_paths` such as `.env`, `*.pem`, `~/.ssh/**`, `~/.aws/**`) are blocked across all modes (with `.env.example`/`.env.sample`/`.env.template` readable), tool outputs redact detected credentials by default (`security.redact_tool_secrets`), and MCP server calls prompt with the server name unless explicitly trusted (`[security] trusted_mcp_servers` or `[security.mcp_servers.<name>] trusted = true`).
 
-Default session token budget is `128,000` (`[agent].max_context_tokens` in config). Optional per-model cost estimation can be configured under `[pricing."<model>"]` (`input_per_million`, `output_per_million`, `cached_per_million`) to display estimated USD cost in `/status`, trace summaries, and turn footers. All persisted logs (including `--debug` headers), SQLite events, `/export` transcripts, and `RecordingProvider` cassettes redact detected API keys and bearer secrets.
+Default session token budget is `128,000` (`[agent].max_context_tokens` in config). All persisted logs (including `--debug` headers), SQLite events, `/export` transcripts, and `RecordingProvider` cassettes redact detected API keys and bearer secrets.
 
 ### On-Demand Subagent Delegation (`delegate`)
 

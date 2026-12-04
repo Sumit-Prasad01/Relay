@@ -213,12 +213,6 @@ class WorkflowsConfig(BaseModel):
         return override.strip() if isinstance(override, str) and override.strip() else default_model
 
 
-class ModelPricingConfig(BaseModel):
-    input_per_million: float = Field(default=0.0, ge=0.0)
-    output_per_million: float = Field(default=0.0, ge=0.0)
-    cached_per_million: float = Field(default=0.0, ge=0.0)
-
-
 class RootConfig(BaseModel):
     default_provider: str = "openrouter"
     default_model: str = "anthropic/claude-3.5-sonnet"
@@ -236,34 +230,3 @@ class RootConfig(BaseModel):
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     mcp: MCPConfig = Field(default_factory=MCPConfig)
     workflows: WorkflowsConfig = Field(default_factory=WorkflowsConfig)
-    pricing: Dict[str, ModelPricingConfig] = Field(default_factory=dict)
-
-    def estimate_cost_usd(
-        self,
-        model: str,
-        prompt_tokens: int,
-        completion_tokens: int,
-        cached_tokens: int = 0,
-    ) -> Optional[float]:
-        """Compute estimated USD cost if user configured [pricing] for the given model."""
-        if not self.pricing or not model:
-            return None
-        entry = self.pricing.get(model)
-        if entry is None and "/" in model:
-            entry = self.pricing.get(model.split("/", 1)[1])
-        if entry is None:
-            low = model.lower()
-            for key, cfg in self.pricing.items():
-                if key.lower() == low or (low.endswith("/" + key.lower())):
-                    entry = cfg
-                    break
-        if entry is None:
-            return None
-        eff_cached = max(0, min(cached_tokens, prompt_tokens))
-        uncached_prompt = max(0, prompt_tokens - eff_cached)
-        cost = (
-            (uncached_prompt / 1_000_000.0) * entry.input_per_million
-            + (eff_cached / 1_000_000.0) * entry.cached_per_million
-            + (max(0, completion_tokens) / 1_000_000.0) * entry.output_per_million
-        )
-        return round(cost, 6)

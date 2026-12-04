@@ -679,12 +679,6 @@ def interactive_session(
                     if state.prompt_tokens_used > 0
                     else 0.0
                 )
-                est_cost = app_ctx.config.estimate_cost_usd(
-                    state.model_name,
-                    state.prompt_tokens_used,
-                    state.completion_tokens_used,
-                    state.cached_tokens_used,
-                )
                 status_body = (
                     f"[{DIM}]Session:[/{DIM}]         {state.session_id}\n"
                     f"[{DIM}]Provider:[/{DIM}]        [{ACCENT}]{state.provider_name}[/{ACCENT}]\n"
@@ -698,8 +692,6 @@ def interactive_session(
                     f"[{DIM}]Cached Tokens:[/{DIM}]   {state.cached_tokens_used:,} ({ratio_pct:.1f}% hit ratio)\n"
                     f"[{DIM}]Files Modified:[/{DIM}]  {', '.join(state.changed_files) if state.changed_files else 'None'}"
                 )
-                if est_cost is not None:
-                    status_body += f"\n[{DIM}]Est. Cost (USD):[/{DIM}] ${est_cost:.4f}"
                 if state.last_permission_decision:
                     status_body += (
                         f"\n[{DIM}]Last Permission:[/{DIM}] "
@@ -724,7 +716,7 @@ def interactive_session(
                     "provider": state.provider_name,
                     "model": state.model_name,
                 }
-                report = build_trace_report(sess_row, events, estimate_cost_fn=app_ctx.config.estimate_cost_usd)
+                report = build_trace_report(sess_row, events)
                 if "--json" in parts[1:]:
                     console.print(_json.dumps(report, indent=2))
                 else:
@@ -1151,8 +1143,6 @@ async def _run_turn_stream(runtime, state, prompt: str) -> None:
     spend_val = tok.get("turn_spend", tok.get("total", 0))
     cached_val = tok.get("cached", 0)
     ratio_pct = (cached_val / tok["prompt"] * 100.0) if tok.get("prompt", 0) > 0 else 0.0
-    cost_val = summary.get("estimated_cost_usd")
-    cost_suffix = f" · cost=${cost_val:.4f}" if cost_val is not None else ""
     if last_turn_summary is not None:
         elapsed_s = last_turn_summary.get("elapsed_ms", 0) / 1000.0
         console.print(
@@ -1166,7 +1156,7 @@ async def _run_turn_stream(runtime, state, prompt: str) -> None:
     console.print(
         f"[{DIM}]Tokens: session={tok['total']:,} "
         f"(prompt {tok['prompt']:,} · completion {tok['completion']:,} · "
-        f"context {ctx_val:,} · turn_spend {spend_val:,} · cached {cached_val:,} [{ratio_pct:.1f}%]{cost_suffix})[/{DIM}]"
+        f"context {ctx_val:,} · turn_spend {spend_val:,} · cached {cached_val:,} [{ratio_pct:.1f}%])[/{DIM}]"
     )
     if summary.get("git_safety_ref"):
         ref = summary["git_safety_ref"]
@@ -1543,7 +1533,7 @@ def trace_command(
             raise typer.Exit(1)
 
     events = app_ctx.event_store.list_events_for_session(session_id)
-    report = build_trace_report(sess, events, estimate_cost_fn=app_ctx.config.estimate_cost_usd)
+    report = build_trace_report(sess, events)
     if json_output:
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
         sys.stdout.flush()
