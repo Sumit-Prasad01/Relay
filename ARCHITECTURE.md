@@ -289,11 +289,19 @@ flowchart TD
     end
 ```
 
-### 5.3 Checkpointing & SQLite State Management
+### 5.3 Checkpointing & Compact Handoff Discipline
 
-Every workflow node transition writes a checkpoint to the `workflow_runs` table:
-- **Resumability**: Interrupted workflows can be resumed from the exact state of the last successful node.
+Every workflow node transition writes a compact checkpoint to the `workflow_runs` table (`WorkflowState.to_compact_checkpoint_json()`):
+- **Structured Subagent Handoffs**: Subagent nodes receive a fresh history seeded with a compact `SubagentHandoff` (`goal`, `relevant_files`, `findings`, `plan`, `last_failure`) rather than full prior-node transcripts, sharing `ContextBuilder` Phase 3 elision and Phase 2 tool truncation. In `TestAndRepairWorkflow`, failure diagnosis is persisted as structured `last_failure` before invoking the implementer.
+- **Bounded Checkpoints & Model Overrides**: SQLite checkpoints strip transient `messages`/`tool_results` lists to stay bounded across retries. Role-specific models can be overridden in config via `[workflows.models]` (`analyst`, `implementer`, `tester`, `reviewer`, `planner`).
 - **Side-Effect Detection**: Prevents accidental re-execution of side-effecting operations (file edits or commands) when resuming a run.
+
+### 5.4 On-Demand Subagent Delegation (`delegate`)
+
+From the main `AgentLoop`, Relay can invoke `delegate(role, task, context?, max_iterations?)` for bounded subtasks (`analyst`, `reviewer`, `tester`):
+- **Isolated Child Execution**: Each delegation creates a SQLite child session (`parent_session_id`, `correlation_id`, `role`), scoped `ToolRegistry`, and fresh `AgentLoop` (`delegation_depth=1`) so intermediate exploration reads never bloat parent history. Only a single summary bounded by `agent.subagent_summary_max_tokens` (`1,500` default) returns to the parent.
+- **Permission Ceiling & Anti-Recursion**: Child permissions inherit deny rules/paths/MCP trust and never exceed the parent mode; nested delegation (`depth >= 2`) is blocked and `delegate` is stripped from child tool schemas.
+- **Parallel Read-Only Batching & Accounting**: Multiple read-only delegations (`analyst`/`reviewer`) in one response run concurrently via `asyncio.Semaphore(agent.max_parallel_subagents)` (`2` default), while `tester` runs serially. Child token spend aggregates into `AgentState` and `/status`.
 
 ---
 

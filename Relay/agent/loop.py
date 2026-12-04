@@ -59,6 +59,10 @@ class ToolExecutionContext:
     event_store: Optional[EventStore] = None
     deny_paths: Optional[List[str]] = None
     redact_tool_secrets: bool = True
+    model_name: Optional[str] = None
+    delegation_depth: int = 0
+    subagent_role: Optional[str] = None
+    correlation_id: Optional[str] = None
 
 
 class AgentLoop:
@@ -74,6 +78,8 @@ class AgentLoop:
         config: RootConfig,
         base_system_prompt: str,
         retry_policy: Optional[RetryPolicy] = None,
+        delegation_depth: int = 0,
+        subagent_role: Optional[str] = None,
     ):
         self.provider = provider
         self.tool_registry = tool_registry
@@ -83,6 +89,8 @@ class AgentLoop:
         self.config = config
         self.base_system_prompt = base_system_prompt
         self.retry_policy = retry_policy or RetryPolicy()
+        self.delegation_depth = delegation_depth
+        self.subagent_role = subagent_role
 
     async def run_turn(
         self,
@@ -136,6 +144,9 @@ class AgentLoop:
             event_store=self.event_store,
             deny_paths=self.config.security.effective_deny_paths(),
             redact_tool_secrets=self.config.security.redact_tool_secrets,
+            model_name=state.model_name,
+            delegation_depth=self.delegation_depth,
+            subagent_role=self.subagent_role,
         )
 
         # 2. Agent cycle
@@ -456,7 +467,9 @@ class AgentLoop:
             )
             fitted_messages, _ = validate_and_repair_history(fitted_messages, strict=False)
             elided_count = getattr(self.context_builder, "last_elided_count", 0)
-            tool_schemas = self.tool_registry.get_schemas()
+            tool_schemas = self.tool_registry.get_schemas(
+                exclude_tools={"delegate"} if self.delegation_depth >= 1 else None,
+            )
 
             req = ModelRequest(
                 model=state.model_name,
@@ -904,21 +917,29 @@ class AgentLoop:
             had_new_unique_call_in_iter = False
             pm = self.tool_registry.permission_manager
 
-            def _is_concurrent_readonly(tool_call: ToolCall, parsed_args: dict) -> bool:
+            from Relay.tools.delegate import DelegateTool
+            from Relay.workflows.subagents import SubagentFactory
+
+            def _batch_kind(tool_call: ToolCall, parsed_args: dict) -> Optional[str]:
+                if tool_call.name == "delegate":
+                    role_val = str(parsed_args.get("role", "")).strip()
+                    if self.delegation_depth == 0 and SubagentFactory.is_read_only_role(role_val):
+                        return "delegate_ro"
+                    return None
                 if tool_call.name not in read_only_tools:
-                    return False
+                    return None
                 if pm is None:
-                    return True
+                    return "readonly"
                 tool_obj = self.tool_registry.get_tool(tool_call.name)
                 if tool_obj is None:
-                    return False
+                    return None
                 act, _ = pm.evaluate_tool(
                     tool_name=tool_call.name,
                     category=tool_obj.category,
                     arguments=parsed_args,
                     tainted=state.tainted,
                 )
-                return act == PermissionAction.ALLOW
+                return "readonly" if act == PermissionAction.ALLOW else None
 
             # Pre-resolve non-cached, valid calls so contiguous read-only runs can run concurrently
             call_entries: List[dict] = []
@@ -1042,18 +1063,19 @@ class AgentLoop:
                         "call_id": call_id,
                         "args": args,
                         "canonical_key": canonical_key,
-                        "concurrent_ok": _is_concurrent_readonly(tc, args),
+                        "batch_kind": _batch_kind(tc, args),
                     }
                 )
 
-            # Group contiguous concurrent-safe read-only calls into parallel batches
+            # Group contiguous concurrent-safe read-only or read-only-delegate calls into parallel batches
             entry_idx = 0
             while entry_idx < len(call_entries):
                 entry = call_entries[entry_idx]
-                if entry["concurrent_ok"]:
+                kind = entry["batch_kind"]
+                if kind is not None:
                     batch = [entry]
                     j = entry_idx + 1
-                    while j < len(call_entries) and call_entries[j]["concurrent_ok"]:
+                    while j < len(call_entries) and call_entries[j]["batch_kind"] == kind:
                         batch.append(call_entries[j])
                         j += 1
                     entry_idx = j
@@ -1075,8 +1097,62 @@ class AgentLoop:
                         turn=state.turn_count,
                         tool_call=item["tc"],
                     )
+                    if item["tc"].name == "delegate":
+                        raw_r = str(item["args"].get("role", "subagent")).strip()
+                        try:
+                            disp = SubagentFactory.get_spec(raw_r).display_name
+                        except ValueError:
+                            disp = raw_r or "Subagent"
+                        task_preview = str(item["args"].get("task", "")).strip().splitlines()[0][:80]
+                        yield AgentEvent(
+                            event_type="subagent_started",
+                            session_id=state.session_id,
+                            turn=state.turn_count,
+                            message=f"{disp}: {task_preview}",
+                            metadata={"role": raw_r, "display_name": disp, "task": task_preview},
+                        )
 
-                if len(batch) > 1:
+                is_delegate_batch = any(it["tc"].name == "delegate" for it in batch)
+                if is_delegate_batch:
+                    sub_sem = asyncio.Semaphore(max(1, self.config.agent.max_parallel_subagents))
+
+                    async def _run_delegate_item(item_dict: dict) -> object:
+                        from dataclasses import replace as dc_replace
+                        from Relay.tools.registry import validate_tool_arguments
+
+                        d_tool = self.tool_registry.get_tool("delegate")
+                        if not isinstance(d_tool, DelegateTool):
+                            return self.tool_registry.execute(
+                                name=item_dict["tc"].name,
+                                arguments=item_dict["args"],
+                                context=tool_exec_context,
+                            )
+                        if self.config.tools.strict_argument_validation:
+                            arg_err = validate_tool_arguments(d_tool.parameters, item_dict["args"])
+                            if arg_err:
+                                from Relay.tools.base import ToolResult
+
+                                return ToolResult.failure(
+                                    code="invalid_arguments",
+                                    message=f"Invalid tool arguments for 'delegate': {arg_err}",
+                                    hint="Check the JSON schema for 'delegate' and pass valid parameters.",
+                                )
+                        sub_ctx = dc_replace(tool_exec_context, correlation_id=item_dict["call_id"])
+                        async with sub_sem:
+                            return await d_tool.run_delegated(
+                                arguments=item_dict["args"],
+                                context=sub_ctx,
+                                provider=active_provider,
+                                base_registry=self.tool_registry,
+                                config=self.config,
+                                event_store=self.event_store,
+                            )
+
+                    if len(batch) > 1:
+                        batch_results = await asyncio.gather(*(_run_delegate_item(it) for it in batch))
+                    else:
+                        batch_results = [await _run_delegate_item(batch[0])]
+                elif len(batch) > 1:
                     sem = asyncio.Semaphore(max(1, self.config.agent.max_parallel_tools))
 
                     async def _run_ro(item_dict: dict) -> object:
@@ -1133,6 +1209,28 @@ class AgentLoop:
                         exit_code=tool_result.exit_code,
                         redaction_metadata=redaction_meta,
                     )
+
+                    if tc.name == "delegate" and tool_result.success and isinstance(tool_result.metadata, dict):
+                        meta = tool_result.metadata
+                        p_tok = int(meta.get("prompt_tokens", 0) or 0)
+                        c_tok = int(meta.get("completion_tokens", 0) or 0)
+                        k_tok = int(meta.get("cached_tokens", 0) or 0)
+                        state.record_subagent_usage(p_tok, c_tok, k_tok)
+                        self.event_store.record_event(
+                            event_type="subagent_completed",
+                            payload=dict(meta),
+                            session_id=state.session_id,
+                            correlation_id=call_id,
+                        )
+                        disp_name = str(meta.get("display_name") or meta.get("role") or "Subagent")
+                        t_calls = int(meta.get("tool_calls_count", 0) or 0)
+                        yield AgentEvent(
+                            event_type="subagent_completed",
+                            session_id=state.session_id,
+                            turn=state.turn_count,
+                            message=f"{disp_name} finished ({t_calls} tool calls, {p_tok + c_tok:,} tokens)",
+                            metadata=dict(meta),
+                        )
 
                     if tool_result.success:
                         if tc.name in read_only_tools:

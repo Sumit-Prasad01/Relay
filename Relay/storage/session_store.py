@@ -22,6 +22,9 @@ class SessionStore:
         provider: str,
         model: str,
         title: str = "New session",
+        parent_session_id: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+        role: Optional[str] = None,
     ) -> str:
         session_id = str(uuid.uuid4())
         now_utc = datetime.now(timezone.utc).isoformat()
@@ -29,12 +32,35 @@ class SessionStore:
         with self.db.transaction() as conn:
             conn.execute(
                 """
-                INSERT INTO sessions (id, workspace, provider, model, title, created_at, updated_at, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'active')
+                INSERT INTO sessions (
+                    id, workspace, provider, model, title, created_at, updated_at, status,
+                    parent_session_id, correlation_id, role
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
                 """,
-                (session_id, str(workspace.resolve()), provider, model, title, now_utc, now_utc),
+                (
+                    session_id,
+                    str(workspace.resolve()),
+                    provider,
+                    model,
+                    title,
+                    now_utc,
+                    now_utc,
+                    parent_session_id,
+                    correlation_id,
+                    role,
+                ),
             )
         return session_id
+
+    def list_child_sessions(self, parent_session_id: str) -> List[Dict[str, Any]]:
+        """List subagent child sessions created for a parent session."""
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM sessions WHERE parent_session_id = ? ORDER BY created_at ASC",
+                (parent_session_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
         with self.db.transaction() as conn:

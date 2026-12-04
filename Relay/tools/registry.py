@@ -134,12 +134,16 @@ class ToolRegistry:
         self,
         permission_mode: Optional[str] = None,
         allowed_tools: Optional[Iterable[str]] = None,
+        exclude_tools: Optional[Iterable[str]] = None,
     ) -> List[BaseTool]:
-        """Return active tools filtered by permission mode, role allowlist, and MCP server toggles."""
+        """Return active tools filtered by permission mode, role allowlist, exclusions, and MCP toggles."""
         eff_mode = permission_mode or (self.permission_manager.mode if self.permission_manager is not None else None)
         allowed_set = set(allowed_tools) if allowed_tools is not None else None
+        excluded_set = set(exclude_tools) if exclude_tools is not None else set()
         exposed: List[BaseTool] = []
         for t in self.list_tools():
+            if t.name in excluded_set:
+                continue
             if eff_mode == "plan" and t.category != "read":
                 continue
             if allowed_set is not None and t.name not in allowed_set:
@@ -154,6 +158,7 @@ class ToolRegistry:
         self,
         permission_mode: Optional[str] = None,
         allowed_tools: Optional[Iterable[str]] = None,
+        exclude_tools: Optional[Iterable[str]] = None,
     ) -> List[ToolDefinition]:
         """Convert exposed tools to provider ToolDefinitions in deterministic name order."""
         return [
@@ -165,6 +170,7 @@ class ToolRegistry:
             for t in self.get_exposed_tools(
                 permission_mode=permission_mode,
                 allowed_tools=allowed_tools,
+                exclude_tools=exclude_tools,
             )
         ]
 
@@ -225,8 +231,11 @@ class ToolRegistry:
                     arguments=arguments,
                     tainted=tainted,
                 )
+                sub_role = getattr(context, "subagent_role", None)
+                base_reason = reason or f"Approve {name}"
+                prompt_reason = f"[Subagent: {sub_role}] {base_reason}" if sub_role else base_reason
                 with ApprovalHandler.scope_policy(allow_persist=can_persist, suggested_rule=rule_sig):
-                    decision = ApprovalHandler.request_approval(reason or f"Approve {name}", target)
+                    decision = ApprovalHandler.request_approval(prompt_reason, target)
                 if isinstance(decision, bool):
                     approved = decision
                     decision_action = "allow" if approved else "deny"
@@ -317,6 +326,7 @@ def create_default_registry(
 ) -> ToolRegistry:
     """Create and populate registry with initial tool catalog (Section 8.1)."""
     from Relay.tools.ask_user import AskUserTool
+    from Relay.tools.delegate import DelegateTool
     from Relay.tools.diagnostics import DiagnoseProjectTool, GetDiagnosticsTool, GetEnvironmentTool
     from Relay.tools.filesystem import FindFilesTool, ListFilesTool, ReadFileTool, WriteFileTool
     from Relay.tools.git import GitBranchTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool
@@ -338,6 +348,7 @@ def create_default_registry(
         ApplyPatchTool,
         SearchCodeTool,
         LoadSkillTool,
+        DelegateTool,
         RunCommandTool,
         RunTestsTool,
         GitStatusTool,

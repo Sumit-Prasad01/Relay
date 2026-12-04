@@ -136,6 +136,10 @@ Protected paths (`deny_paths` such as `.env`, `*.pem`, `~/.ssh/**`, `~/.aws/**`)
 
 Default session token budget is `128,000` (`[agent].max_context_tokens` in config).
 
+### On-Demand Subagent Delegation (`delegate`)
+
+The main loop can delegate bounded subtasks to isolated specialist roles (`analyst`, `reviewer`, `tester`) with depth-1 anti-recursion, non-escalating permission ceilings, SQLite child session lineage (`parent_session_id`), parallel read-only execution (`[agent].max_parallel_subagents = 2`), bounded summaries (`[agent].subagent_summary_max_tokens = 1500`), and aggregated token reporting in `/status`. Workflow stages and delegated roles also support per-role model overrides in `[workflows.models]` (`analyst`, `implementer`, `tester`, `reviewer`, `planner`) and compact `SubagentHandoff` checkpoints.
+
 ### Context Compaction Tuning
 
 You can optionally route hard-threshold context compaction (`75%` default; `60%` soft elision) to a fast, lower-cost model in `config.toml`:

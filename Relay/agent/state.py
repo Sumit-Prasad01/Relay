@@ -22,6 +22,10 @@ class AgentState:
     completion_tokens_used: int = 0
     total_tokens_used: int = 0
     cached_tokens_used: int = 0
+    subagent_prompt_tokens_used: int = 0
+    subagent_completion_tokens_used: int = 0
+    subagent_total_tokens_used: int = 0
+    subagent_runs_count: int = 0
     context_tokens: int = 0
     turn_spend_tokens: int = 0
     changed_files: List[str] = field(default_factory=list)
@@ -87,6 +91,24 @@ class AgentState:
         self.context_tokens = prompt_tokens
         self.turn_spend_tokens += prompt_tokens + completion_tokens
 
+    def record_subagent_usage(
+        self,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cached_tokens: int = 0,
+    ) -> None:
+        """Aggregate subagent token spend into both subagent counters and session totals."""
+        total = prompt_tokens + completion_tokens
+        self.subagent_prompt_tokens_used += prompt_tokens
+        self.subagent_completion_tokens_used += completion_tokens
+        self.subagent_total_tokens_used += total
+        self.subagent_runs_count += 1
+        self.prompt_tokens_used += prompt_tokens
+        self.completion_tokens_used += completion_tokens
+        self.total_tokens_used += total
+        self.cached_tokens_used += cached_tokens
+        self.turn_spend_tokens += total
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "session_id": self.session_id,
@@ -100,6 +122,10 @@ class AgentState:
             "completion_tokens_used": self.completion_tokens_used,
             "total_tokens_used": self.total_tokens_used,
             "cached_tokens_used": self.cached_tokens_used,
+            "subagent_prompt_tokens_used": self.subagent_prompt_tokens_used,
+            "subagent_completion_tokens_used": self.subagent_completion_tokens_used,
+            "subagent_total_tokens_used": self.subagent_total_tokens_used,
+            "subagent_runs_count": self.subagent_runs_count,
             "context_tokens": self.context_tokens,
             "turn_spend_tokens": self.turn_spend_tokens,
             "changed_files": list(self.changed_files),

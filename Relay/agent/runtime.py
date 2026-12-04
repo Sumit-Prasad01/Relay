@@ -135,6 +135,10 @@ class AgentRuntime:
         todos: list[dict[str, str]] = []
         latest_compaction: Optional[Dict[str, Any]] = None
         git_safety_ref: Optional[str] = None
+        subagent_prompt_tokens = 0
+        subagent_completion_tokens = 0
+        subagent_total_tokens = 0
+        subagent_runs_count = 0
         for ev in self.app_context.event_store.list_events_for_session(session_id):
             ev_type = ev.get("event_type")
             payload = ev.get("payload") or {}
@@ -149,6 +153,13 @@ class AgentRuntime:
                     todos = [dict(t) for t in payload["todos"]]
             elif ev_type == "git_safety_ref_created" and payload.get("ref"):
                 git_safety_ref = str(payload["ref"])
+            elif ev_type == "subagent_completed":
+                p_tok = int(payload.get("prompt_tokens", 0) or 0)
+                c_tok = int(payload.get("completion_tokens", 0) or 0)
+                subagent_prompt_tokens += p_tok
+                subagent_completion_tokens += c_tok
+                subagent_total_tokens += p_tok + c_tok
+                subagent_runs_count += 1
 
         if latest_compaction is not None:
             cut_seq = latest_compaction.get("compacted_up_to_sequence")
@@ -181,6 +192,10 @@ class AgentRuntime:
             turn_count=len([m for m in raw_messages if m.get("role") == "user"]),
             todos=todos,
             git_safety_ref=git_safety_ref,
+            subagent_prompt_tokens_used=subagent_prompt_tokens,
+            subagent_completion_tokens_used=subagent_completion_tokens,
+            subagent_total_tokens_used=subagent_total_tokens,
+            subagent_runs_count=subagent_runs_count,
         )
         return state
 

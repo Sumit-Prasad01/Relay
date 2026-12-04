@@ -5,9 +5,10 @@ from Relay.workflows.graph_factory import WorkflowRunner, WorkflowType
 from Relay.workflows.planner import PlanAndExecuteWorkflow
 from Relay.workflows.repair import TestAndRepairWorkflow
 from Relay.workflows.reviewer import CodeReviewWorkflow
-from Relay.workflows.state import ReviewFinding, WorkflowState
+from Relay.workflows.state import ReviewFinding, SubagentHandoff, WorkflowState
 from Relay.workflows.subagents import (
     SpecialistSubagent,
+    SubagentFactory,
     SubagentResult,
     create_analyst_subagent,
     create_implementer_subagent,
@@ -20,6 +21,8 @@ __all__ = [
     "PlanAndExecuteWorkflow",
     "ReviewFinding",
     "SpecialistSubagent",
+    "SubagentFactory",
+    "SubagentHandoff",
     "SubagentResult",
     "TestAndRepairWorkflow",
     "WorkflowCheckpointer",

@@ -668,6 +668,12 @@ def render_tool_call(
         out.print(f"\n[bold {ACCENT}]⚙ FIND FILES[/bold {ACCENT}] [#f8fafc]{escape(pat)}[/#f8fafc] [{DIM}]in {escape(str(rel))}[/{DIM}]")
         return True
 
+    if name == "delegate":
+        role = str(arguments.get("role") or "subagent")
+        task = str(arguments.get("task") or "").strip().splitlines()[0][:90]
+        out.print(f"\n[bold {ACCENT}]⚙ DELEGATE[/bold {ACCENT}] [{ACCENT_ALT}]{escape(role)}[/{ACCENT_ALT}] [{DIM}]— {escape(task)}[/{DIM}]")
+        return True
+
     if name == "multi_edit":
         path = arguments.get("path")
         edits = arguments.get("edits")

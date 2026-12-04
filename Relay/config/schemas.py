@@ -12,6 +12,8 @@ class AgentConfig(BaseModel):
     max_tool_calls: int = Field(default=100, ge=1, le=1000)
     task_timeout_seconds: int = Field(default=1800, ge=10)
     max_parallel_tools: int = Field(default=4, ge=1, le=16)
+    max_parallel_subagents: int = Field(default=2, ge=1, le=8)
+    subagent_summary_max_tokens: int = Field(default=1500, ge=200, le=6000)
     max_context_tokens: int = Field(default=128000, ge=1000)
     max_turn_spend_tokens: int = Field(default=1_500_000, ge=0)
     stream: bool = True
@@ -181,6 +183,34 @@ class MCPConfig(BaseModel):
     schema_warn_threshold_tokens: int = Field(default=3000, ge=100)
 
 
+class WorkflowModelsConfig(BaseModel):
+    analyst: Optional[str] = None
+    implementer: Optional[str] = None
+    tester: Optional[str] = None
+    reviewer: Optional[str] = None
+    planner: Optional[str] = None
+
+
+class WorkflowsConfig(BaseModel):
+    models: WorkflowModelsConfig = Field(default_factory=WorkflowModelsConfig)
+
+    def model_for_role(self, role: str, default_model: str) -> str:
+        key = (role or "").strip().lower()
+        mapping = {
+            "analyst": self.models.analyst,
+            "repository_analyst": self.models.analyst,
+            "implementer": self.models.implementer,
+            "implementation_specialist": self.models.implementer,
+            "tester": self.models.tester,
+            "test_specialist": self.models.tester,
+            "reviewer": self.models.reviewer,
+            "code_reviewer": self.models.reviewer,
+            "planner": self.models.planner,
+        }
+        override = mapping.get(key)
+        return override.strip() if isinstance(override, str) and override.strip() else default_model
+
+
 class RootConfig(BaseModel):
     default_provider: str = "openrouter"
     default_model: str = "anthropic/claude-3.5-sonnet"
@@ -197,3 +227,4 @@ class RootConfig(BaseModel):
     context: ContextConfig = Field(default_factory=ContextConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     mcp: MCPConfig = Field(default_factory=MCPConfig)
+    workflows: WorkflowsConfig = Field(default_factory=WorkflowsConfig)

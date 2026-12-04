@@ -684,6 +684,7 @@ def interactive_session(
                     f"[{DIM}]Context Size:[/{DIM}]    {state.context_tokens:,}\n"
                     f"[{DIM}]Turn Spend:[/{DIM}]      {state.turn_spend_tokens:,}\n"
                     f"[{DIM}]Session Tokens:[/{DIM}]  {state.total_tokens_used:,}\n"
+                    f"[{DIM}]Subagent Spend:[/{DIM}]  {state.subagent_total_tokens_used:,} tokens ({state.subagent_runs_count} runs)\n"
                     f"[{DIM}]Cached Tokens:[/{DIM}]   {state.cached_tokens_used:,} ({ratio_pct:.1f}% hit ratio)\n"
                     f"[{DIM}]Files Modified:[/{DIM}]  {', '.join(state.changed_files) if state.changed_files else 'None'}"
                 )
@@ -983,6 +984,15 @@ async def _run_turn_stream(runtime, state, prompt: str) -> None:
                 _stop_spinner()
                 _flush_markdown()
                 last_render_valid = render_tool_call(event.tool_call, target_console=console)
+            elif event.event_type == "subagent_started" and event.message:
+                _start_spinner(f"{event.message}...")
+            elif event.event_type == "subagent_completed" and event.message:
+                from rich.markup import escape
+
+                _stop_spinner()
+                _flush_markdown()
+                console.print(f"[{ACCENT_ALT}]◆ {escape(event.message)}[/{ACCENT_ALT}]")
+                _start_spinner("Thinking...")
             elif event.event_type == "tool_call_started" and event.tool_call:
                 _start_spinner(f"Executing {event.tool_call.name}...")
             elif event.event_type == "tool_call_completed" and event.tool_result:

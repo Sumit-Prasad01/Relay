@@ -27,7 +27,7 @@ class WorkflowCheckpointer:
         """Persist a state checkpoint with secrets redacted."""
         run_id = workflow_id or str(uuid.uuid4())
         now_utc = datetime.now(timezone.utc).isoformat()
-        state_json = redact_secrets(state.model_dump_json())
+        state_json = redact_secrets(state.to_compact_checkpoint_json())
 
         with self.db.transaction() as conn:
             # Ensure parent session exists to satisfy FK constraint

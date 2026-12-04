@@ -1,7 +1,7 @@
 """Plan-and-execute workflow graph with approval checkpoints (Section 11.1 A)."""
 
-from typing import Any, Dict, List, Optional
-from Relay.agent.messages import assistant_message, user_message
+from typing import Any, Optional
+from Relay.agent.messages import user_message
 from Relay.providers.base import LLMProvider, ModelRequest
 from Relay.tools.registry import ToolRegistry
 from Relay.workflows.checkpoints import WorkflowCheckpointer
@@ -17,10 +17,14 @@ class PlanAndExecuteWorkflow:
         tool_registry: ToolRegistry,
         model: str,
         checkpointer: Optional[WorkflowCheckpointer] = None,
+        planner_model: Optional[str] = None,
+        implementer_model: Optional[str] = None,
     ):
         self.provider = provider
         self.tool_registry = tool_registry
         self.model = model
+        self.planner_model = planner_model or model
+        self.implementer_model = implementer_model or model
         self.checkpointer = checkpointer
 
     async def step_plan(self, state: WorkflowState, context: Any) -> WorkflowState:
@@ -32,7 +36,7 @@ class PlanAndExecuteWorkflow:
             "Format each step starting with a number like '1. Step description'."
         )
         req = ModelRequest(
-            model=self.model,
+            model=self.planner_model,
             messages=[user_message(prompt)],
             temperature=0.1,
         )
@@ -67,14 +71,14 @@ class PlanAndExecuteWorkflow:
 
         while state.current_step < len(state.plan):
             current_step_text = state.plan[state.current_step]
+            handoff = state.build_handoff(goal=f"Step {state.current_step + 1}/{len(state.plan)}: {current_step_text}")
             step_prompt = (
-                f"You are executing Step {state.current_step + 1}/{len(state.plan)}: {current_step_text}\n"
-                f"Overall goal: {state.user_request}\n"
+                f"{handoff.to_prompt()}\n\n"
                 "Use tools to implement this step cleanly."
             )
 
             req = ModelRequest(
-                model=self.model,
+                model=self.implementer_model,
                 messages=[user_message(step_prompt)],
                 tools=tool_schemas if tool_schemas else None,
             )

@@ -29,6 +29,8 @@ AgentEventType = Literal[
     "mode_changed",
     "turn_completed",
     "stop_condition_met",
+    "subagent_started",
+    "subagent_completed",
     "session_finished",
     "error",
 ]
