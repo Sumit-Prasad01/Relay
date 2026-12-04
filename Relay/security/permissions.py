@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 from Relay.config.schemas import DEFAULT_DENY_PATHS, SecurityConfig
 from Relay.security.command_policy import CommandPolicy, CommandRisk
@@ -481,14 +481,21 @@ class PermissionManager:
         ok, _, _ = resolve_workspace_path(self.workspace_root, str(target_path))
         return ok
 
-    def evaluate_tool(
+    def evaluate_tool_with_details(
         self,
         tool_name: str,
         category: str,  # read, write, execute, git
         arguments: dict,
         tainted: bool = False,
-    ) -> Tuple[PermissionAction, Optional[str]]:
-        """Determine whether tool invocation is allowed, needs human approval, or is denied."""
+    ) -> Dict[str, Any]:
+        """Evaluate tool permission and return structured audit metadata + explanation."""
+        target_str = str(arguments.get("command") or arguments.get("path") or arguments.get("file") or "").strip()
+        risk_str = category
+        if tool_name in ("run_command", "run_tests"):
+            cmd = str(arguments.get("command") or ("pytest" if tool_name == "run_tests" else ""))
+            cmd_risk, _ = CommandPolicy.classify(cmd)
+            risk_str = cmd_risk.value
+
         action, reason = self._evaluate_base_policy(tool_name, category, arguments, tainted=tainted)
 
         # Explicit deny_paths & deny_rules win across ALL modes (including full-auto)
@@ -497,15 +504,30 @@ class PermissionManager:
             if path_arg is not None and str(path_arg).strip():
                 matched_deny_path = is_path_denied(str(path_arg), self.workspace_root, self.deny_paths)
                 if matched_deny_path:
-                    return (
-                        PermissionAction.DENY,
-                        f"Access denied: '{path_arg}' matches protected deny rule '{matched_deny_path}'.",
-                    )
+                    deny_reason = f"Access denied: '{path_arg}' matches protected deny rule '{matched_deny_path}'."
+                    return {
+                        "action": PermissionAction.DENY,
+                        "reason": deny_reason,
+                        "mode": self.mode,
+                        "risk": risk_str,
+                        "rule": f"deny_path:{matched_deny_path}",
+                        "target": str(path_arg),
+                        "explanation": f"Blocked by deny rule '{matched_deny_path}' (applies across all modes including '{self.mode}')",
+                    }
 
         if action != PermissionAction.DENY and self.deny_rules:
             for rule in self.deny_rules:
                 if self._matches_rule(rule, tool_name, category, arguments, is_allow=False):
-                    return PermissionAction.DENY, f"Blocked by explicit deny rule '{rule}'."
+                    deny_reason = f"Blocked by explicit deny rule '{rule}'."
+                    return {
+                        "action": PermissionAction.DENY,
+                        "reason": deny_reason,
+                        "mode": self.mode,
+                        "risk": risk_str,
+                        "rule": f"deny:{rule}",
+                        "target": target_str or tool_name,
+                        "explanation": f"Blocked by explicit deny rule '{rule}'",
+                    }
 
         # Explicit allow rules (CLI, session, workspace) promote ASK -> ALLOW when session is untainted
         if action == PermissionAction.ASK and not tainted:
@@ -518,9 +540,65 @@ class PermissionManager:
                     is_allow=True,
                     baseline_risk=rule_obj.baseline_risk,
                 ):
-                    return PermissionAction.ALLOW, None
+                    return {
+                        "action": PermissionAction.ALLOW,
+                        "reason": None,
+                        "mode": self.mode,
+                        "risk": risk_str,
+                        "rule": f"{rule_obj.scope}:{rule_obj.id}:{rule_obj.pattern}",
+                        "target": target_str or tool_name,
+                        "explanation": f"Approved by {rule_obj.scope} rule {rule_obj.id} ('{rule_obj.pattern}')",
+                    }
 
-        return action, reason
+        if action == PermissionAction.DENY:
+            explanation = reason or f"Denied in '{self.mode}' mode for '{tool_name}'"
+            matched_rule = f"mode:{self.mode}" if self.mode == "plan" else f"policy:{risk_str}"
+        elif action == PermissionAction.ASK:
+            if tool_name.startswith("mcp__"):
+                srv = _extract_mcp_server(tool_name)
+                explanation = (
+                    f"Tainted session requires approval for MCP server '{srv}'"
+                    if tainted
+                    else f"Untrusted MCP server '{srv}' requires explicit approval (mode: {self.mode})"
+                )
+                matched_rule = f"mcp_trust:{srv}"
+            elif tool_name in ("run_command", "run_tests"):
+                explanation = f"Classified {risk_str} by CommandPolicy: '{target_str}' (mode: {self.mode})"
+                matched_rule = f"command_policy:{risk_str}"
+            elif tainted:
+                explanation = f"Tainted session requires approval for '{tool_name}' ({category})"
+                matched_rule = "taint_gating"
+            else:
+                explanation = f"Mode '{self.mode}' requires confirmation for {category} tool '{tool_name}'"
+                matched_rule = f"mode:{self.mode}"
+        else:
+            if tool_name in ("run_command", "run_tests"):
+                explanation = f"Classified {risk_str} by CommandPolicy: '{target_str}' (allowed in '{self.mode}')"
+                matched_rule = f"command_policy:{risk_str}"
+            else:
+                explanation = f"Allowed in '{self.mode}' mode ({category})"
+                matched_rule = f"mode:{self.mode}"
+
+        return {
+            "action": action,
+            "reason": reason,
+            "mode": self.mode,
+            "risk": risk_str,
+            "rule": matched_rule,
+            "target": target_str or tool_name,
+            "explanation": explanation,
+        }
+
+    def evaluate_tool(
+        self,
+        tool_name: str,
+        category: str,  # read, write, execute, git
+        arguments: dict,
+        tainted: bool = False,
+    ) -> Tuple[PermissionAction, Optional[str]]:
+        """Determine whether tool invocation is allowed, needs human approval, or is denied."""
+        details = self.evaluate_tool_with_details(tool_name, category, arguments, tainted=tainted)
+        return details["action"], details["reason"]
 
     def _evaluate_base_policy(
         self,

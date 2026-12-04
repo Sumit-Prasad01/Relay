@@ -614,11 +614,25 @@ def render_tool_call(
             render_tool_error(name, "Invalid run_command arguments: 'command' must be a non-empty string.", target_console=out)
             return False
         timeout = arguments.get("timeout")
+        bg = bool(arguments.get("background", False))
+        title_label = "RUN BACKGROUND" if bg else "RUN COMMAND"
         render_command_preview(
             command=command,
             timeout=timeout if isinstance(timeout, int) else None,
+            title_label=title_label,
             target_console=out,
         )
+        return True
+
+    if name == "read_process_output":
+        proc_id = str(arguments.get("id") or "")
+        since_off = int(arguments.get("since_offset", 0) or 0)
+        out.print(f"\n[bold {ACCENT}]⚙ READ PROCESS[/bold {ACCENT}] [#f8fafc]{escape(proc_id)}[/#f8fafc] [{DIM}](offset={since_off})[/{DIM}]")
+        return True
+
+    if name == "stop_process":
+        proc_id = str(arguments.get("id") or "")
+        out.print(f"\n[bold {ACCENT}]⚙ STOP PROCESS[/bold {ACCENT}] [#f8fafc]{escape(proc_id)}[/#f8fafc]")
         return True
 
     if name == "run_tests":

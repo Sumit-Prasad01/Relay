@@ -3,9 +3,10 @@
 import asyncio
 import json
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import AsyncIterator, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from Relay.agent.events import AgentEvent
 from Relay.agent.messages import (
@@ -63,6 +64,12 @@ class ToolExecutionContext:
     delegation_depth: int = 0
     subagent_role: Optional[str] = None
     correlation_id: Optional[str] = None
+    parent_correlation_id: Optional[str] = None
+    last_permission_decision: Optional[Dict[str, Any]] = None
+    background_manager: Optional[Any] = None
+    sandbox: Optional[Any] = None
+    default_command_timeout_seconds: int = 120
+    max_command_timeout_seconds: int = 600
 
 
 class AgentLoop:
@@ -80,6 +87,8 @@ class AgentLoop:
         retry_policy: Optional[RetryPolicy] = None,
         delegation_depth: int = 0,
         subagent_role: Optional[str] = None,
+        background_manager: Optional[Any] = None,
+        parent_correlation_id: Optional[str] = None,
     ):
         self.provider = provider
         self.tool_registry = tool_registry
@@ -91,6 +100,8 @@ class AgentLoop:
         self.retry_policy = retry_policy or RetryPolicy()
         self.delegation_depth = delegation_depth
         self.subagent_role = subagent_role
+        self.background_manager = background_manager
+        self.parent_correlation_id = parent_correlation_id
 
     async def run_turn(
         self,
@@ -103,6 +114,23 @@ class AgentLoop:
         state.clear_taint()
         turn_start_time = time.time()
         turn_tool_calls = 0
+        turn_correlation_id = f"turn_{state.turn_count}_{uuid.uuid4().hex[:8]}"
+        turn_prompt_tokens = 0
+        turn_completion_tokens = 0
+        turn_cached_tokens = 0
+        turn_commands_run: List[str] = []
+        turn_denied_start = len(state.denied_actions)
+        stop_reason = "completed"
+        stop_message = "Turn completed cleanly."
+
+        def _record_trace(event_type: str, payload: Dict[str, Any]) -> None:
+            self.event_store.record_event(
+                event_type=event_type,
+                payload=payload,
+                session_id=state.session_id,
+                correlation_id=turn_correlation_id,
+                parent_correlation_id=self.parent_correlation_id,
+            )
 
         # 1. Record and append user message
         u_msg = user_message(user_input)
@@ -127,6 +155,14 @@ class AgentLoop:
             if self.tool_registry.permission_manager is not None
             else self.config.permission_mode
         )
+        from Relay.security.sandbox import SandboxRunner
+
+        sandbox_runner = SandboxRunner(
+            workspace_root=state.workspace_root,
+            timeout_seconds=self.config.terminal.timeout_seconds,
+            max_timeout_seconds=self.config.terminal.max_command_timeout_seconds,
+            max_output_bytes=self.config.terminal.max_output_bytes,
+        )
         tool_exec_context = ToolExecutionContext(
             workspace_root=state.workspace_root,
             session_id=state.session_id,
@@ -147,6 +183,13 @@ class AgentLoop:
             model_name=state.model_name,
             delegation_depth=self.delegation_depth,
             subagent_role=self.subagent_role,
+            correlation_id=turn_correlation_id,
+            parent_correlation_id=self.parent_correlation_id,
+            last_permission_decision=state.last_permission_decision,
+            background_manager=self.background_manager,
+            sandbox=sandbox_runner,
+            default_command_timeout_seconds=self.config.terminal.timeout_seconds,
+            max_command_timeout_seconds=self.config.terminal.max_command_timeout_seconds,
         )
 
         # 2. Agent cycle
@@ -327,11 +370,7 @@ class AgentLoop:
                 "emergency": emergency,
                 "error": comp_res.error,
             }
-            self.event_store.record_event(
-                event_type="compaction",
-                payload=payload,
-                session_id=state.session_id,
-            )
+            _record_trace("compaction", payload)
             return AgentEvent(
                 event_type="compaction",
                 session_id=state.session_id,
@@ -406,9 +445,23 @@ class AgentLoop:
             )
             if stop_check:
                 reason, reason_msg = stop_check
+                stop_reason = reason
+                stop_message = reason_msg
+                if reason == "cancelled" and self.background_manager is not None and self.delegation_depth == 0:
+                    self.background_manager.stop_all()
                 state.is_finished = True
                 state.finish_reason = reason
                 stop_summary = _build_stop_summary(reason, reason_msg)
+                _record_trace(
+                    "stop",
+                    {
+                        "reason": reason,
+                        "message": reason_msg,
+                        "turn": state.turn_count,
+                        "iterations": state.iteration_count,
+                        "tool_calls": turn_tool_calls,
+                    },
+                )
                 yield AgentEvent(
                     event_type="stop_condition_met",
                     session_id=state.session_id,
@@ -483,6 +536,28 @@ class AgentLoop:
             breakdown = TokenEstimator.estimate_request_breakdown(
                 req,
                 base_system_prompt=self.base_system_prompt,
+            )
+            if elided_count > 0:
+                _record_trace(
+                    "elision",
+                    {
+                        "turn": state.turn_count,
+                        "iteration": state.iteration_count,
+                        "elided_count": elided_count,
+                    },
+                )
+            _record_trace(
+                "model_request",
+                {
+                    "turn": state.turn_count,
+                    "iteration": state.iteration_count,
+                    "provider": state.provider_name,
+                    "model": state.model_name,
+                    "estimated_prompt_tokens": breakdown.total_estimated_prompt_tokens,
+                    "breakdown": breakdown.to_dict(),
+                    "tools_count": len(tool_schemas) if tool_schemas else 0,
+                    "elided_count": elided_count,
+                },
             )
 
             yield AgentEvent(
@@ -559,20 +634,24 @@ class AgentLoop:
                         if transient_attempt < self.retry_policy.max_retries:
                             delay = self.retry_policy.get_delay(transient_attempt, error=exc)
                             transient_attempt += 1
-                            self.event_store.record_event(
-                                event_type="retry_attempt",
-                                payload={
-                                    "attempt": transient_attempt,
-                                    "delay_s": delay,
-                                    "error": str(exc),
-                                },
-                                session_id=state.session_id,
-                            )
+                            retry_payload = {
+                                "turn": state.turn_count,
+                                "iteration": state.iteration_count,
+                                "attempt": transient_attempt,
+                                "delay_s": delay,
+                                "error_type": type(exc).__name__,
+                                "error": str(exc),
+                            }
+                            _record_trace("retry", retry_payload)
+                            _record_trace("retry_attempt", retry_payload)
+                            from Relay.utils.logging import redact_secrets
+
+                            safe_exc = redact_secrets(str(exc))
                             yield AgentEvent(
                                 event_type="retry_attempt",
                                 session_id=state.session_id,
                                 turn=state.turn_count,
-                                message=f"Transient provider error ({exc}); retrying in {delay}s ({transient_attempt}/{self.retry_policy.max_retries})",
+                                message=f"Transient provider error ({safe_exc}); retrying in {delay}s ({transient_attempt}/{self.retry_policy.max_retries})",
                             )
                             if delay > 0:
                                 await asyncio.sleep(delay)
@@ -597,10 +676,19 @@ class AgentLoop:
                             state.model_name = target_m
                             req = req.model_copy(update={"model": target_m})
                             transient_attempt = 0
-                            self.event_store.record_event(
-                                event_type="provider_failover",
-                                payload={"from": prev_ref, "to": f"{target_p}/{target_m}", "error": str(exc)},
-                                session_id=state.session_id,
+                            _record_trace(
+                                "provider_failover",
+                                {"from": prev_ref, "to": f"{target_p}/{target_m}", "error": str(exc)},
+                            )
+                            _record_trace(
+                                "retry",
+                                {
+                                    "turn": state.turn_count,
+                                    "iteration": state.iteration_count,
+                                    "attempt": transient_attempt,
+                                    "failover_to": f"{target_p}/{target_m}",
+                                    "error_type": type(exc).__name__,
+                                },
                             )
                             yield AgentEvent(
                                 event_type="retry_attempt",
@@ -643,6 +731,16 @@ class AgentLoop:
                         retry_msg = f"Model called undeclared tool; prompting correction ({tool_validation_retries}/3)"
 
                     _set_correction_message(correction_text)
+                    _record_trace(
+                        "self_correction",
+                        {
+                            "turn": state.turn_count,
+                            "iteration": state.iteration_count,
+                            "reason": "tool_parse_error" if is_tool_parse_err else "undeclared_tool",
+                            "attempt": tool_validation_retries,
+                            "error": err_str,
+                        },
+                    )
                     yield AgentEvent(
                         event_type="retry_attempt",
                         session_id=state.session_id,
@@ -666,13 +764,22 @@ class AgentLoop:
                     state.iteration_count += 1
                     continue
 
+                from Relay.utils.logging import redact_secrets
+
+                safe_err = redact_secrets(err_str)
+                stop_reason = "error"
+                stop_message = safe_err
+                _record_trace(
+                    "stop",
+                    {"reason": "error", "message": safe_err, "turn": state.turn_count, "iteration": state.iteration_count},
+                )
                 yield AgentEvent(
                     event_type="error",
                     session_id=state.session_id,
                     turn=state.turn_count,
-                    error=err_str,
+                    error=safe_err,
                 )
-                state.last_error = err_str
+                state.last_error = safe_err
                 break
 
             # Detect max_tokens cutoff leaving unterminated tool-call JSON -> never execute truncated calls
@@ -688,14 +795,13 @@ class AgentLoop:
                     truncation_retries += 1
                     if self.config.agent.max_output_tokens_bump is not None:
                         output_tokens_override = self.config.agent.max_output_tokens_bump
-                    self.event_store.record_event(
-                        event_type="tool_call_truncated",
-                        payload={
+                    _record_trace(
+                        "tool_call_truncated",
+                        {
                             "finish_reason": completion_finish_reason,
                             "tools": [tc_chk.name for tc_chk in collected_tool_calls],
                             "iteration": state.iteration_count,
                         },
-                        session_id=state.session_id,
                     )
                     _set_correction_message(
                         "Your previous response was cut off by max_tokens (finish_reason=length) with an incomplete tool-call JSON payload. "
@@ -735,6 +841,25 @@ class AgentLoop:
                 iter_usage.prompt_tokens,
                 iter_usage.completion_tokens,
                 iter_usage.cached_tokens,
+            )
+            turn_prompt_tokens += iter_usage.prompt_tokens
+            turn_completion_tokens += iter_usage.completion_tokens
+            turn_cached_tokens += iter_usage.cached_tokens
+            _record_trace(
+                "model_response",
+                {
+                    "turn": state.turn_count,
+                    "iteration": state.iteration_count,
+                    "provider": state.provider_name,
+                    "model": state.model_name,
+                    "finish_reason": completion_finish_reason,
+                    "prompt_tokens": iter_usage.prompt_tokens,
+                    "completion_tokens": iter_usage.completion_tokens,
+                    "cached_tokens": iter_usage.cached_tokens,
+                    "estimated_usage": iter_usage.estimated,
+                    "tool_calls_count": len(collected_tool_calls),
+                    "content_chars": len(full_content),
+                },
             )
             if turn_iter > 0 and not iter_usage.estimated:
                 caps_fn = getattr(self.provider, "get_capabilities", None)
@@ -782,11 +907,7 @@ class AgentLoop:
                 iter_usage.estimated,
                 breakdown.to_dict(),
             )
-            self.event_store.record_event(
-                event_type="token_breakdown",
-                payload=token_payload,
-                session_id=state.session_id,
-            )
+            _record_trace("token_breakdown", token_payload)
 
             # Deduplicate identical tool calls within a single response (ignoring distinct IDs)
             def _canonical_args(raw: str) -> str:
@@ -859,10 +980,14 @@ class AgentLoop:
                             content=stored_n["content"],
                             raw_payload=stored_n["raw_payload"],
                         )
-                        self.event_store.record_event(
-                            event_type="nudge",
-                            payload={"reason": "verify_before_finish", "message": nudge_text},
-                            session_id=state.session_id,
+                        _record_trace(
+                            "nudge",
+                            {
+                                "turn": state.turn_count,
+                                "iteration": state.iteration_count,
+                                "reason": "verify_before_finish",
+                                "message": nudge_text,
+                            },
                         )
                         yield AgentEvent(
                             event_type="nudge",
@@ -886,11 +1011,7 @@ class AgentLoop:
                     )
                     plan_file.write_text(plan_doc, encoding="utf-8")
                     rel_plan = f".relay/plans/{state.session_id}.md"
-                    self.event_store.record_event(
-                        event_type="plan_saved",
-                        payload={"path": rel_plan},
-                        session_id=state.session_id,
-                    )
+                    _record_trace("plan_saved", {"path": rel_plan})
                     yield AgentEvent(
                         event_type="plan_saved",
                         session_id=state.session_id,
@@ -899,11 +1020,50 @@ class AgentLoop:
                         message=f"Saved plan artifact to {rel_plan}",
                     )
 
+                elapsed_ms = int((time.time() - turn_start_time) * 1000)
+                turn_total_tokens = turn_prompt_tokens + turn_completion_tokens
+                cache_ratio = round(
+                    (turn_cached_tokens / turn_prompt_tokens) * 100.0, 1
+                ) if turn_prompt_tokens > 0 else 0.0
+                est_cost = self.config.estimate_cost_usd(
+                    state.model_name,
+                    state.prompt_tokens_used,
+                    state.completion_tokens_used,
+                    state.cached_tokens_used,
+                )
+                turn_summary = {
+                    "turn": state.turn_count,
+                    "iterations": turn_iter,
+                    "tool_calls": turn_tool_calls,
+                    "files_changed": list(turn_changed_files),
+                    "commands_run": list(turn_commands_run),
+                    "denied_actions": state.denied_actions[turn_denied_start:],
+                    "prompt_tokens": turn_prompt_tokens,
+                    "completion_tokens": turn_completion_tokens,
+                    "cached_tokens": turn_cached_tokens,
+                    "total_tokens": turn_total_tokens,
+                    "cache_ratio": cache_ratio,
+                    "elapsed_ms": elapsed_ms,
+                    "subagent_tokens": state.subagent_total_tokens_used,
+                    "estimated_cost_usd": est_cost,
+                }
+                _record_trace(
+                    "stop",
+                    {
+                        "reason": stop_reason,
+                        "message": stop_message,
+                        "turn": state.turn_count,
+                        "iterations": turn_iter,
+                        "tool_calls": turn_tool_calls,
+                    },
+                )
+                _record_trace("turn_completed", turn_summary)
                 yield AgentEvent(
                     event_type="turn_completed",
                     session_id=state.session_id,
                     turn=state.turn_count,
                     message="Turn completed with final answer.",
+                    metadata={"summary": turn_summary},
                 )
                 break
 
@@ -1007,14 +1167,13 @@ class AgentLoop:
                     args, repaired_steps = tc.parse_arguments_with_repair()
                     if repaired_steps:
                         tc.arguments = json.dumps(args)
-                        self.event_store.record_event(
-                            event_type="json_repaired",
-                            payload={
+                        _record_trace(
+                            "json_repaired",
+                            {
                                 "call_id": call_id,
                                 "tool": tc.name,
                                 "repairs": repaired_steps,
                             },
-                            session_id=state.session_id,
                         )
                 except ValueError as parse_err:
                     from Relay.tools.base import ToolResult
@@ -1036,6 +1195,16 @@ class AgentLoop:
                         call_id=call_id,
                         output=bad_result.content,
                         exit_code=None,
+                    )
+                    _record_trace(
+                        "self_correction",
+                        {
+                            "turn": state.turn_count,
+                            "iteration": state.iteration_count,
+                            "reason": "invalid_arguments",
+                            "tool": tc.name,
+                            "error": str(parse_err),
+                        },
                     )
                     yield AgentEvent(
                         event_type="tool_call_failed",
@@ -1091,6 +1260,16 @@ class AgentLoop:
                         arguments=item["args"],
                         status="executing",
                     )
+                    _record_trace(
+                        "tool_requested",
+                        {
+                            "turn": state.turn_count,
+                            "iteration": state.iteration_count,
+                            "call_id": item["call_id"],
+                            "tool": item["tc"].name,
+                            "arguments": item["args"],
+                        },
+                    )
                     yield AgentEvent(
                         event_type="tool_call_started",
                         session_id=state.session_id,
@@ -1137,7 +1316,41 @@ class AgentLoop:
                                     message=f"Invalid tool arguments for 'delegate': {arg_err}",
                                     hint="Check the JSON schema for 'delegate' and pass valid parameters.",
                                 )
-                        sub_ctx = dc_replace(tool_exec_context, correlation_id=item_dict["call_id"])
+                        pm = self.tool_registry.permission_manager
+                        if pm is not None:
+                            eval_info = pm.evaluate_tool_with_details(
+                                tool_name="delegate",
+                                category=d_tool.category,
+                                arguments=item_dict["args"],
+                                tainted=bool(tool_exec_context.tainted),
+                            )
+                            act = eval_info["action"]
+                            perm_rec = {
+                                "tool": "delegate",
+                                "action": act.value,
+                                "decision": "policy_deny" if act == PermissionAction.DENY else "auto_allow",
+                                "mode": eval_info["mode"],
+                                "risk": eval_info["risk"],
+                                "rule": eval_info["rule"],
+                                "target": eval_info["target"],
+                                "reason": eval_info["reason"] or eval_info["explanation"],
+                                "explanation": eval_info["explanation"],
+                            }
+                            tool_exec_context.last_permission_decision = perm_rec
+                            _record_trace("permission_decision", perm_rec)
+                            if act == PermissionAction.DENY:
+                                from Relay.tools.base import ToolResult
+
+                                return ToolResult.failure(
+                                    code="permission_denied",
+                                    message=perm_rec["reason"],
+                                    content=f"Blocked by policy: {perm_rec['reason']}",
+                                )
+                        sub_ctx = dc_replace(
+                            tool_exec_context,
+                            correlation_id=item_dict["call_id"],
+                            parent_correlation_id=turn_correlation_id,
+                        )
                         async with sub_sem:
                             return await d_tool.run_delegated(
                                 arguments=item_dict["args"],
@@ -1177,11 +1390,7 @@ class AgentLoop:
                         ref = create_git_safety_ref(state.workspace_root, state.session_id)
                         if ref:
                             state.git_safety_ref = ref
-                            self.event_store.record_event(
-                                event_type="git_safety_ref_created",
-                                payload={"ref": ref},
-                                session_id=state.session_id,
-                            )
+                            _record_trace("git_safety_ref_created", {"ref": ref})
                     batch_results = [
                         self.tool_registry.execute(
                             name=it0["tc"].name,
@@ -1191,10 +1400,32 @@ class AgentLoop:
                     ]
 
                 for item, tool_result in zip(batch, batch_results):
+                    if tool_exec_context.last_permission_decision is not None:
+                        state.last_permission_decision = dict(tool_exec_context.last_permission_decision)
                     tc = item["tc"]
                     call_id = item["call_id"]
                     args = item["args"]
                     canonical_key = item["canonical_key"]
+                    if tc.name in ("run_command", "run_tests"):
+                        cmd_str = str(args.get("command") or ("pytest" if tc.name == "run_tests" else "")).strip()
+                        if cmd_str:
+                            turn_commands_run.append(cmd_str)
+                            state.commands_run.append(cmd_str)
+                    res_meta = tool_result.metadata if isinstance(tool_result.metadata, dict) else {}
+                    _record_trace(
+                        "tool_executed",
+                        {
+                            "turn": state.turn_count,
+                            "iteration": state.iteration_count,
+                            "call_id": call_id,
+                            "tool": tc.name,
+                            "success": tool_result.success,
+                            "exit_code": tool_result.exit_code,
+                            "duration_ms": tool_result.duration_ms,
+                            "truncated": bool(res_meta.get("truncated", False)),
+                            "error": tool_result.error,
+                        },
+                    )
 
                     # Record full tool result in database while model receives truncated content
                     full_output = (
@@ -1216,11 +1447,9 @@ class AgentLoop:
                         c_tok = int(meta.get("completion_tokens", 0) or 0)
                         k_tok = int(meta.get("cached_tokens", 0) or 0)
                         state.record_subagent_usage(p_tok, c_tok, k_tok)
-                        self.event_store.record_event(
-                            event_type="subagent_completed",
-                            payload=dict(meta),
-                            session_id=state.session_id,
-                            correlation_id=call_id,
+                        _record_trace(
+                            "subagent_completed",
+                            {"call_id": call_id, **dict(meta)},
                         )
                         disp_name = str(meta.get("display_name") or meta.get("role") or "Subagent")
                         t_calls = int(meta.get("tool_calls_count", 0) or 0)
@@ -1259,11 +1488,7 @@ class AgentLoop:
                             failed_calls.add(canonical_key)
 
                     if tc.name == "todo_write" and tool_result.success:
-                        self.event_store.record_event(
-                            event_type="todo_updated",
-                            payload={"todos": [dict(t) for t in state.todos]},
-                            session_id=state.session_id,
-                        )
+                        _record_trace("todo_updated", {"todos": [dict(t) for t in state.todos]})
                         yield AgentEvent(
                             event_type="todo_updated",
                             session_id=state.session_id,
@@ -1328,16 +1553,15 @@ class AgentLoop:
                             )
                             tainted_in_iter = True
                             tool_exec_context.tainted = True
-                            self.event_store.record_event(
-                                event_type="taint_set",
-                                payload={
+                            _record_trace(
+                                "taint_set",
+                                {
                                     "reason": reason,
                                     "source": tc.name,
                                     "match": inj_match,
                                     "call_id": call_id,
                                     "ttl_iterations": sec_cfg.taint_ttl_iterations,
                                 },
-                                session_id=state.session_id,
                             )
                             yield AgentEvent(
                                 event_type="security_warning",
@@ -1363,15 +1587,14 @@ class AgentLoop:
                             )
                             tainted_in_iter = True
                             tool_exec_context.tainted = True
-                            self.event_store.record_event(
-                                event_type="taint_set",
-                                payload={
+                            _record_trace(
+                                "taint_set",
+                                {
                                     "reason": reason,
                                     "source": tc.name,
                                     "call_id": call_id,
                                     "ttl_iterations": sec_cfg.taint_ttl_iterations,
                                 },
-                                session_id=state.session_id,
                             )
 
                     t_msg = tool_result_message(
@@ -1458,10 +1681,14 @@ class AgentLoop:
                     content=stored_w["content"],
                     raw_payload=stored_w["raw_payload"],
                 )
-                self.event_store.record_event(
-                    event_type="nudge",
-                    payload={"reason": "limit_approaching", "message": wrap_msg},
-                    session_id=state.session_id,
+                _record_trace(
+                    "nudge",
+                    {
+                        "turn": state.turn_count,
+                        "iteration": state.iteration_count,
+                        "reason": "limit_approaching",
+                        "message": wrap_msg,
+                    },
                 )
                 yield AgentEvent(
                     event_type="nudge",

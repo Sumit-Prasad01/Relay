@@ -16,6 +16,7 @@ from Relay.cli.commands import (
     plan_command,
     provider_app,
     sessions_app,
+    trace_command,
     undo_command,
 )
 from Relay.cli.display import console, print_banner
@@ -39,6 +40,7 @@ app.command("doctor", help="Run system diagnostics and verify environment")(doct
 app.command("ask", help="Execute an autonomous coding task")(ask_command)
 app.command("plan", help="Produce an inspection and execution plan in read-only mode")(plan_command)
 app.command("undo", help="Revert the latest turn's file changes for a session")(undo_command)
+app.command("trace", help="Inspect structured execution trace timeline for a session")(trace_command)
 
 
 @app.callback(invoke_without_command=True)

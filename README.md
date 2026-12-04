@@ -69,7 +69,9 @@ Inside an interactive `relay` session:
 - `/help` — Show all interactive commands
 - `/model` — Switch provider, API key, or model mid-session (also supports `/model <model>`, `/model <provider>`, or `/model <provider> <model>`)
 - `/diff` — Show working tree unified git diff
-- `/status` — Show active provider, model, permission mode, modified files, and token usage
+- `/status` — Show active provider, model, permission mode, modified files, last permission decision, background processes, and token/optional USD cost usage
+- `/trace [--json]` — Inspect the chronological execution trace (`seq`, `correlation_id`, subagent `parent_correlation_id`, retries, compactions, tool outcomes)
+- `/why` — Explain why the last permission decision was allowed, prompted, or denied (including rule/policy/taint details)
 - `/permissions [mode|list|revoke <id>]` — Switch permission mode (`plan`, `ask`, `auto-edit`, `full-auto`), list active scoped rules & trusted MCP servers, or revoke a rule
 - `/mcp [list|enable <name>|disable <name>]` — Inspect attached MCP servers and toggle server tool schemas for the current session
 - `/sessions` — List recent sessions for the current workspace
@@ -106,6 +108,9 @@ relay undo --session <SESSION_ID>
 
 # Read-only analysis and planning
 relay plan "Refactor session database queries"
+
+# Inspect recorded session execution trace timeline or structured JSON
+relay trace <SESSION_ID> [--json]
 ```
 
 #### Headless `relay ask` Exit Codes
@@ -134,11 +139,15 @@ Relay resolves configuration in strict precedence order:
 
 Protected paths (`deny_paths` such as `.env`, `*.pem`, `~/.ssh/**`, `~/.aws/**`) are blocked across all modes (with `.env.example`/`.env.sample`/`.env.template` readable), tool outputs redact detected credentials by default (`security.redact_tool_secrets`), and MCP server calls prompt with the server name unless explicitly trusted (`[security] trusted_mcp_servers` or `[security.mcp_servers.<name>] trusted = true`).
 
-Default session token budget is `128,000` (`[agent].max_context_tokens` in config).
+Default session token budget is `128,000` (`[agent].max_context_tokens` in config). Optional per-model cost estimation can be configured under `[pricing."<model>"]` (`input_per_million`, `output_per_million`, `cached_per_million`) to display estimated USD cost in `/status`, trace summaries, and turn footers. All persisted logs (including `--debug` headers), SQLite events, `/export` transcripts, and `RecordingProvider` cassettes redact detected API keys and bearer secrets.
 
 ### On-Demand Subagent Delegation (`delegate`)
 
 The main loop can delegate bounded subtasks to isolated specialist roles (`analyst`, `reviewer`, `tester`) with depth-1 anti-recursion, non-escalating permission ceilings, SQLite child session lineage (`parent_session_id`), parallel read-only execution (`[agent].max_parallel_subagents = 2`), bounded summaries (`[agent].subagent_summary_max_tokens = 1500`), and aggregated token reporting in `/status`. Workflow stages and delegated roles also support per-role model overrides in `[workflows.models]` (`analyst`, `implementer`, `tester`, `reviewer`, `planner`) and compact `SubagentHandoff` checkpoints.
+
+### Long-Running Commands & Environment Fidelity
+
+Commands run with closed stdin (`DEVNULL`) and non-interactive environment defaults (`CI=1`, `GIT_TERMINAL_PROMPT=0`, `PAGER=cat`, `PIP_NO_INPUT=1`), per-command timeouts (`[terminal].timeout_seconds = 120`, capped at `max_command_timeout_seconds = 600`), process-tree cleanup on timeout/cancel, workspace `.venv` priority with manifest missing-module hints, and session-scoped background processes via `run_command(background=true)`, `read_process_output`, and `stop_process` (listed in `/status`).
 
 ### Context Compaction Tuning
 

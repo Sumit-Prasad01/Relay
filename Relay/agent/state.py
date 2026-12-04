@@ -29,7 +29,9 @@ class AgentState:
     context_tokens: int = 0
     turn_spend_tokens: int = 0
     changed_files: List[str] = field(default_factory=list)
+    commands_run: List[str] = field(default_factory=list)
     denied_actions: List[Dict[str, str]] = field(default_factory=list)
+    last_permission_decision: Optional[Dict[str, Any]] = None
     git_safety_ref: Optional[str] = None
     read_file_hashes: Dict[str, str] = field(default_factory=dict)
     todos: List[Dict[str, str]] = field(default_factory=list)
@@ -129,7 +131,9 @@ class AgentState:
             "context_tokens": self.context_tokens,
             "turn_spend_tokens": self.turn_spend_tokens,
             "changed_files": list(self.changed_files),
+            "commands_run": list(self.commands_run),
             "denied_actions": [dict(d) for d in self.denied_actions],
+            "last_permission_decision": dict(self.last_permission_decision) if self.last_permission_decision else None,
             "git_safety_ref": self.git_safety_ref,
             "todos": [dict(t) for t in self.todos],
             "last_compaction_iteration": self.last_compaction_iteration,

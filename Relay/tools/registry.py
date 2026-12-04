@@ -206,13 +206,44 @@ class ToolRegistry:
         # 1. Permission evaluation
         if self.permission_manager:
             tainted = bool(getattr(context, "tainted", False))
-            action, reason = self.permission_manager.evaluate_tool(
+            eval_info = self.permission_manager.evaluate_tool_with_details(
                 tool_name=name,
                 category=tool.category,
                 arguments=arguments,
                 tainted=tainted,
             )
+            action = eval_info["action"]
+            reason = eval_info["reason"]
+            ev_store = getattr(context, "event_store", None)
+            sess_id = getattr(context, "session_id", None)
+            corr_id = getattr(context, "correlation_id", None)
+            parent_corr_id = getattr(context, "parent_correlation_id", None)
+
+            perm_record: Dict[str, Any] = {
+                "tool": name,
+                "action": action.value,
+                "decision": "policy_deny" if action == PermissionAction.DENY else "auto_allow",
+                "mode": eval_info["mode"],
+                "risk": eval_info["risk"],
+                "rule": eval_info["rule"],
+                "target": eval_info["target"],
+                "reason": reason or eval_info["explanation"],
+                "explanation": eval_info["explanation"],
+            }
+
             if action == PermissionAction.DENY:
+                try:
+                    setattr(context, "last_permission_decision", perm_record)
+                except Exception:
+                    pass
+                if ev_store is not None and sess_id:
+                    ev_store.record_event(
+                        event_type="permission_decision",
+                        payload=perm_record,
+                        session_id=sess_id,
+                        correlation_id=corr_id,
+                        parent_correlation_id=parent_corr_id,
+                    )
                 return ToolResult.failure(
                     code="permission_denied",
                     message=reason or f"Action '{name}' is blocked by permission policy.",
@@ -247,6 +278,9 @@ class ToolRegistry:
                     decision_scope = decision.scope
                     instruction = decision.instruction
 
+                perm_record["decision"] = decision_action
+                perm_record["explanation"] = f"{eval_info['explanation']} -> user decision: '{decision_action}'"
+
                 if approved and (
                     decision_action in ("allow_session", "allow_workspace")
                     or decision_scope in ("session", "workspace")
@@ -259,8 +293,6 @@ class ToolRegistry:
                             baseline_risk=baseline_risk,
                         )
                         sess_store = getattr(context, "session_store", None)
-                        sess_id = getattr(context, "session_id", None)
-                        ev_store = getattr(context, "event_store", None)
                         if added and sess_store is not None and sess_id:
                             sess_store.record_approval(
                                 session_id=sess_id,
@@ -280,7 +312,25 @@ class ToolRegistry:
                                     "baseline_risk": added.baseline_risk,
                                 },
                                 session_id=sess_id,
+                                correlation_id=corr_id,
+                                parent_correlation_id=parent_corr_id,
                             )
+                        if added:
+                            perm_record["rule"] = f"{added.scope}:{added.id}:{added.pattern}"
+                            perm_record["explanation"] = f"Approved by {added.scope} rule {added.id} ('{added.pattern}')"
+
+                try:
+                    setattr(context, "last_permission_decision", perm_record)
+                except Exception:
+                    pass
+                if ev_store is not None and sess_id:
+                    ev_store.record_event(
+                        event_type="permission_decision",
+                        payload=perm_record,
+                        session_id=sess_id,
+                        correlation_id=corr_id,
+                        parent_correlation_id=parent_corr_id,
+                    )
 
                 if not approved:
                     if decision_action == "instruct" and instruction:
@@ -299,6 +349,19 @@ class ToolRegistry:
                         message="User rejected this tool execution.",
                         hint="Choose a safer alternative or ask the user how to proceed.",
                         content="User rejected this tool execution.",
+                    )
+            else:
+                try:
+                    setattr(context, "last_permission_decision", perm_record)
+                except Exception:
+                    pass
+                if ev_store is not None and sess_id:
+                    ev_store.record_event(
+                        event_type="permission_decision",
+                        payload=perm_record,
+                        session_id=sess_id,
+                        correlation_id=corr_id,
+                        parent_correlation_id=parent_corr_id,
                     )
 
         # 2. Tool execution with exception bounding
@@ -333,7 +396,7 @@ def create_default_registry(
     from Relay.tools.patch import ApplyPatchTool, EditFileTool, MultiEditTool
     from Relay.tools.search import SearchCodeTool
     from Relay.tools.skills import LoadSkillTool
-    from Relay.tools.terminal import RunCommandTool
+    from Relay.tools.terminal import ReadProcessOutputTool, RunCommandTool, StopProcessTool
     from Relay.tools.tests import RunTestsTool
     from Relay.tools.todo import TodoWriteTool
 
@@ -350,6 +413,8 @@ def create_default_registry(
         LoadSkillTool,
         DelegateTool,
         RunCommandTool,
+        ReadProcessOutputTool,
+        StopProcessTool,
         RunTestsTool,
         GitStatusTool,
         GitDiffTool,

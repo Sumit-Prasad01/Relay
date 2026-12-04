@@ -15,6 +15,7 @@ from Relay.context.tokenizer import TokenBudget
 from Relay.providers.base import ModelMessage
 from Relay.providers.factory import create_provider
 from Relay.security.permissions import PermissionManager
+from Relay.security.sandbox import BackgroundProcessManager
 from Relay.security.snapshots import SnapshotManager
 from Relay.tools.mcp.manager import MCPManager
 from Relay.tools.registry import create_default_registry
@@ -78,8 +79,12 @@ class AgentRuntime:
             context_config=self.config.context,
         )
 
-        # 4. Snapshots
+        # 4. Snapshots & session background processes
         self.snapshots = SnapshotManager(workspace_root=self.workspace_root)
+        self.background_manager = BackgroundProcessManager(
+            workspace_root=self.workspace_root,
+            max_buffer_bytes=self.config.terminal.background_buffer_bytes,
+        )
 
         # 5. Base system prompt
         prompts_dir = Path(__file__).parent / "prompts"
@@ -139,6 +144,7 @@ class AgentRuntime:
         subagent_completion_tokens = 0
         subagent_total_tokens = 0
         subagent_runs_count = 0
+        last_permission_decision: Optional[Dict[str, Any]] = None
         for ev in self.app_context.event_store.list_events_for_session(session_id):
             ev_type = ev.get("event_type")
             payload = ev.get("payload") or {}
@@ -160,6 +166,8 @@ class AgentRuntime:
                 subagent_completion_tokens += c_tok
                 subagent_total_tokens += p_tok + c_tok
                 subagent_runs_count += 1
+            elif ev_type == "permission_decision" and isinstance(payload, dict):
+                last_permission_decision = dict(payload)
 
         if latest_compaction is not None:
             cut_seq = latest_compaction.get("compacted_up_to_sequence")
@@ -196,6 +204,7 @@ class AgentRuntime:
             subagent_completion_tokens_used=subagent_completion_tokens,
             subagent_total_tokens_used=subagent_total_tokens,
             subagent_runs_count=subagent_runs_count,
+            last_permission_decision=last_permission_decision,
         )
         return state
 
@@ -220,6 +229,7 @@ class AgentRuntime:
             event_store=self.app_context.event_store,
             config=self.config,
             base_system_prompt=self.base_system_prompt,
+            background_manager=self.background_manager,
         )
 
         try:
@@ -230,8 +240,14 @@ class AgentRuntime:
                 await provider.aclose()
 
     def cancel(self, state: AgentState) -> None:
-        """Signal cancellation for an active state."""
+        """Signal cancellation for an active state and stop any running background processes."""
         state.is_cancelled = True
+        self.background_manager.stop_all()
+
+    def shutdown(self) -> None:
+        """Clean up session background processes and MCP child processes."""
+        self.background_manager.stop_all()
+        self.mcp_manager.shutdown()
 
     def get_diff(self) -> str:
         """Produce working tree unified diff via git."""
@@ -412,12 +428,19 @@ class AgentRuntime:
         return report
 
     def summarize_changes(self, state: AgentState) -> Dict[str, Any]:
-        """Summarize modifications, denials, safety ref, and resource usage for a completed task."""
+        """Summarize modifications, commands, denials, safety ref, cost, and resource usage for a completed task."""
+        est_cost = self.config.estimate_cost_usd(
+            state.model_name,
+            state.prompt_tokens_used,
+            state.completion_tokens_used,
+            state.cached_tokens_used,
+        )
         return {
             "session_id": state.session_id,
             "turns": state.turn_count,
             "iterations": state.iteration_count,
             "changed_files": list(state.changed_files),
+            "commands_run": list(state.commands_run),
             "denied_actions": [dict(d) for d in state.denied_actions],
             "git_safety_ref": state.git_safety_ref,
             "tokens": {
@@ -427,7 +450,9 @@ class AgentRuntime:
                 "cached": state.cached_tokens_used,
                 "context": state.context_tokens,
                 "turn_spend": state.turn_spend_tokens,
+                "subagent_total": state.subagent_total_tokens_used,
             },
+            "estimated_cost_usd": est_cost,
             "finish_reason": state.finish_reason,
             "diff": self.get_diff(),
         }

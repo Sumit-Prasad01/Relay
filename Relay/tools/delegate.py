@@ -172,6 +172,7 @@ class DelegateTool(BaseTool):
             base_system_prompt=spec.system_prompt,
             delegation_depth=int(getattr(context, "delegation_depth", 0) or 0) + 1,
             subagent_role=spec.role,
+            parent_correlation_id=getattr(context, "parent_correlation_id", None) or getattr(context, "correlation_id", None),
         )
 
         final_assistant_text = ""

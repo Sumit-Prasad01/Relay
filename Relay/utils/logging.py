@@ -22,8 +22,18 @@ _SECRET_PATTERNS = [
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),  # GitHub fine-grained PAT
     re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),  # Slack token
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),  # AWS Access Key ID
+    re.compile(
+        r"([\"']?(?:authorization|x-api-key|api-key)[\"']?\s*[:=]\s*[\"']?(?:bearer\s+)?)([^\s\"',}\]]{4,})([\"']?)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(\bBearer\s+)([^\s\"',}\]]{12,})()",
+        re.IGNORECASE,
+    ),
     re.compile(r"(api[_-]?key|secret|password|bearer|token)\s*[:=]\s*['\"]?([a-zA-Z0-9_\-\.]{8,})['\"]?", re.IGNORECASE),
 ]
+
+_SENSITIVE_KEY_RE = re.compile(r"^(?:authorization|x-api-key|api[_-]?key|secret|password|token)$", re.IGNORECASE)
 
 
 def redact_secrets(text: str) -> str:
@@ -33,11 +43,33 @@ def redact_secrets(text: str) -> str:
 
     redacted = text
     for pattern in _SECRET_PATTERNS:
-        if pattern.groups > 1:
+        if pattern.groups == 3:
+            redacted = pattern.sub(r"\1***REDACTED***\3", redacted)
+        elif pattern.groups > 1:
             redacted = pattern.sub(r"\1=***REDACTED***", redacted)
         else:
             redacted = pattern.sub("***REDACTED***", redacted)
     return redacted
+
+
+def redact_secrets_recursive(obj: Any) -> Any:
+    """Recursively redact secret patterns and sensitive header/credential dict values."""
+    if isinstance(obj, str):
+        return redact_secrets(obj)
+    if isinstance(obj, list):
+        return [redact_secrets_recursive(item) for item in obj]
+    if isinstance(obj, tuple):
+        return [redact_secrets_recursive(item) for item in obj]
+    if isinstance(obj, dict):
+        cleaned: Dict[str, Any] = {}
+        for k, v in obj.items():
+            k_str = str(k)
+            if _SENSITIVE_KEY_RE.match(k_str) and isinstance(v, str) and v.strip():
+                cleaned[k_str] = "***REDACTED***"
+            else:
+                cleaned[k_str] = redact_secrets_recursive(v)
+        return cleaned
+    return obj
 
 
 class RedactingFormatter(logging.Formatter):

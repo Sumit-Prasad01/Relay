@@ -4,7 +4,7 @@ import asyncio
 import shutil
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 import typer
 from Relay.app import create_app_context
@@ -557,6 +557,7 @@ def interactive_session(
                 style=RELAY_PROMPT_STYLE,
             ).strip()
         except (KeyboardInterrupt, EOFError):
+            runtime.shutdown()
             console.print(f"\n[{DIM}]Goodbye![/{DIM}]")
             break
 
@@ -569,6 +570,7 @@ def interactive_session(
             cmd = parts[0].lower()
 
             if cmd in ("/quit", "/exit"):
+                runtime.shutdown()
                 console.print(f"[{DIM}]Goodbye![/{DIM}]")
                 break
             elif cmd == "/help":
@@ -581,6 +583,8 @@ def interactive_session(
                     f"[{ACCENT}]/status[/{ACCENT}]            Show active provider, model, permissions, and stats\n"
                     f"[{ACCENT}]/permissions [..][/{ACCENT}]  Switch mode, list rules (`/permissions list`), or revoke (`/permissions revoke <id>`)\n"
                     f"[{ACCENT}]/mcp [..][/{ACCENT}]          List or toggle MCP servers (`/mcp list`, `/mcp enable|disable <name>`)\n"
+                    f"[{ACCENT}]/trace [--json][/{ACCENT}]    Show execution trace timeline for current session\n"
+                    f"[{ACCENT}]/why[/{ACCENT}]               Explain the most recent permission decision\n"
                     f"[{ACCENT}]/execute [file][/{ACCENT}]    Approve and execute a saved plan artifact\n"
                     f"[{ACCENT}]/undo [--force][/{ACCENT}]    Revert the most recent turn's file changes\n"
                     f"[{ACCENT}]/rewind <n>[/{ACCENT}]        Revert file changes and history to before turn n\n"
@@ -675,6 +679,12 @@ def interactive_session(
                     if state.prompt_tokens_used > 0
                     else 0.0
                 )
+                est_cost = app_ctx.config.estimate_cost_usd(
+                    state.model_name,
+                    state.prompt_tokens_used,
+                    state.completion_tokens_used,
+                    state.cached_tokens_used,
+                )
                 status_body = (
                     f"[{DIM}]Session:[/{DIM}]         {state.session_id}\n"
                     f"[{DIM}]Provider:[/{DIM}]        [{ACCENT}]{state.provider_name}[/{ACCENT}]\n"
@@ -688,7 +698,42 @@ def interactive_session(
                     f"[{DIM}]Cached Tokens:[/{DIM}]   {state.cached_tokens_used:,} ({ratio_pct:.1f}% hit ratio)\n"
                     f"[{DIM}]Files Modified:[/{DIM}]  {', '.join(state.changed_files) if state.changed_files else 'None'}"
                 )
+                if est_cost is not None:
+                    status_body += f"\n[{DIM}]Est. Cost (USD):[/{DIM}] ${est_cost:.4f}"
+                if state.last_permission_decision:
+                    status_body += (
+                        f"\n[{DIM}]Last Permission:[/{DIM}] "
+                        f"{state.last_permission_decision.get('explanation', '')}"
+                    )
+                bg_procs = runtime.background_manager.list_processes() if hasattr(runtime, "background_manager") else []
+                if bg_procs:
+                    bg_lines = []
+                    for p in bg_procs:
+                        st_lbl = "running" if p["running"] else f"exit={p['exit_code']}"
+                        bg_lines.append(f"{p['id']} ({st_lbl}): {p['command'][:50]}")
+                    status_body += f"\n[{DIM}]Background Procs:[/{DIM}] {'; '.join(bg_lines)}"
                 console.print(Panel(status_body, title="Session Status", box=box.ROUNDED, border_style=BORDER, expand=False))
+                continue
+            elif cmd == "/trace":
+                import json as _json
+                from Relay.cli.trace import build_trace_report, render_trace_timeline
+
+                events = app_ctx.event_store.list_events_for_session(state.session_id)
+                sess_row = app_ctx.session_store.get_session(state.session_id) or {
+                    "id": state.session_id,
+                    "provider": state.provider_name,
+                    "model": state.model_name,
+                }
+                report = build_trace_report(sess_row, events, estimate_cost_fn=app_ctx.config.estimate_cost_usd)
+                if "--json" in parts[1:]:
+                    console.print(_json.dumps(report, indent=2))
+                else:
+                    render_trace_timeline(report, target_console=console)
+                continue
+            elif cmd == "/why":
+                from Relay.cli.trace import render_permission_explanation
+
+                render_permission_explanation(state.last_permission_decision, target_console=console)
                 continue
             elif cmd == "/permissions":
                 sub = parts[1].lower() if len(parts) > 1 else ""
@@ -933,6 +978,7 @@ async def _run_turn_stream(runtime, state, prompt: str) -> None:
     active_label = ""
     md_buffer = ""
     last_render_valid = True
+    last_turn_summary: Optional[Dict[str, Any]] = None
 
     def _start_spinner(label: str) -> None:
         nonlocal active_status, active_label
@@ -1076,6 +1122,10 @@ async def _run_turn_stream(runtime, state, prompt: str) -> None:
                 _stop_spinner()
                 _flush_markdown()
                 console.print(f"\n[{MUTED}]⏹ {event.message}[/{MUTED}]")
+            elif event.event_type == "turn_completed":
+                maybe_sum = (event.metadata or {}).get("summary")
+                if isinstance(maybe_sum, dict):
+                    last_turn_summary = maybe_sum
     finally:
         _stop_spinner()
         _flush_markdown()
@@ -1100,10 +1150,23 @@ async def _run_turn_stream(runtime, state, prompt: str) -> None:
     ctx_val = tok.get("context", tok.get("prompt", 0))
     spend_val = tok.get("turn_spend", tok.get("total", 0))
     cached_val = tok.get("cached", 0)
+    ratio_pct = (cached_val / tok["prompt"] * 100.0) if tok.get("prompt", 0) > 0 else 0.0
+    cost_val = summary.get("estimated_cost_usd")
+    cost_suffix = f" · cost=${cost_val:.4f}" if cost_val is not None else ""
+    if last_turn_summary is not None:
+        elapsed_s = last_turn_summary.get("elapsed_ms", 0) / 1000.0
+        console.print(
+            f"[{DIM}]Summary: iterations={last_turn_summary.get('iterations', 0)} · "
+            f"tools={last_turn_summary.get('tool_calls', 0)} · "
+            f"files={len(last_turn_summary.get('files_changed', []))} · "
+            f"commands={len(last_turn_summary.get('commands_run', []))} · "
+            f"denied={len(last_turn_summary.get('denied_actions', []))} · "
+            f"elapsed={elapsed_s:.2f}s[/{DIM}]"
+        )
     console.print(
         f"[{DIM}]Tokens: session={tok['total']:,} "
         f"(prompt {tok['prompt']:,} · completion {tok['completion']:,} · "
-        f"context {ctx_val:,} · turn_spend {spend_val:,} · cached {cached_val:,})[/{DIM}]"
+        f"context {ctx_val:,} · turn_spend {spend_val:,} · cached {cached_val:,} [{ratio_pct:.1f}%]{cost_suffix})[/{DIM}]"
     )
     if summary.get("git_safety_ref"):
         ref = summary["git_safety_ref"]
@@ -1337,6 +1400,8 @@ def ask_command(
         runtime.cancel(state)
         if fmt == "text":
             console.print("\n[yellow]Task cancelled by user (Ctrl+C).[/yellow]")
+    finally:
+        runtime.shutdown()
 
     if fmt == "json":
         summary = runtime.summarize_changes(state)
@@ -1454,3 +1519,33 @@ def eval_compare(
     console.print(format_comparison(cmp))
     if cmp.has_regressions:
         raise typer.Exit(1)
+
+
+def trace_command(
+    session_id: str = typer.Argument(..., help="Session ID (or prefix) to inspect trace timeline"),
+    json_output: bool = typer.Option(False, "--json", help="Print normalized trace as JSON"),
+    workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="Workspace path"),
+) -> None:
+    """Display the structured execution trace timeline for a recorded session."""
+    import json
+    import sys
+    from Relay.cli.trace import build_trace_report, render_trace_timeline
+
+    app_ctx = create_app_context(workspace_root=workspace)
+    sess = app_ctx.session_store.get_session(session_id)
+    if not sess:
+        matches = [s for s in app_ctx.session_store.list_sessions() if s["id"].startswith(session_id)]
+        if len(matches) == 1:
+            sess = matches[0]
+            session_id = sess["id"]
+        else:
+            console.print(f"[red]Session '{session_id}' not found.[/red]")
+            raise typer.Exit(1)
+
+    events = app_ctx.event_store.list_events_for_session(session_id)
+    report = build_trace_report(sess, events, estimate_cost_fn=app_ctx.config.estimate_cost_usd)
+    if json_output:
+        sys.stdout.write(json.dumps(report, indent=2) + "\n")
+        sys.stdout.flush()
+    else:
+        render_trace_timeline(report, target_console=console)

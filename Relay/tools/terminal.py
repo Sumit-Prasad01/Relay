@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
-from Relay.security.sandbox import ExecutionResult, SandboxRunner
+from Relay.security.sandbox import BackgroundProcessManager, ExecutionResult, SandboxRunner
 from Relay.tools.base import BaseTool, ToolError, ToolResult
 from Relay.tools.output_limits import (
     cap_line_width,
@@ -25,6 +25,24 @@ _MOD_NOT_FOUND_RE = re.compile(r"(?:ModuleNotFoundError|ImportError): No module 
 _PERM_DENIED_RE = re.compile(r"(?:permission denied|access is denied|operation not permitted)", re.IGNORECASE)
 
 
+def _find_dependency_manifest(workspace_root: Path, mod_name: str) -> Optional[str]:
+    """Return manifest filename if mod_name looks declared as a dependency in workspace."""
+    root_pkg = mod_name.split(".")[0].strip().lower().replace("_", "-")
+    if not root_pkg:
+        return None
+    for fname in ("pyproject.toml", "requirements.txt", "requirements-dev.txt", "setup.cfg"):
+        cand = workspace_root / fname
+        if not cand.is_file():
+            continue
+        try:
+            text = cand.read_text(encoding="utf-8", errors="replace").lower().replace("_", "-")
+        except OSError:
+            continue
+        if re.search(rf"(?<![a-z0-9\-]){re.escape(root_pkg)}(?![a-z0-9\-])", text):
+            return fname
+    return None
+
+
 def build_command_failure_error(
     res: ExecutionResult,
     command: str,
@@ -33,10 +51,11 @@ def build_command_failure_error(
     """Build a structured ToolError with actionable hints for command or test failures."""
     combined = res.output
     if res.timed_out:
+        sec = res.timeout_seconds or max(1, round(res.duration_ms / 1000))
         return ToolError(
             code="timeout",
-            message=f"Command timed out after {res.duration_ms}ms (exit_code={res.exit_code}).",
-            hint="Narrow the command scope, pass a larger timeout, or split into smaller steps.",
+            message=f"Command timed out after {sec}s (exit_code={res.exit_code}).",
+            hint="Use run_command(background=true) for servers/watchers, narrow the command scope, or pass a larger timeout.",
         )
 
     hints: list[str] = []
@@ -49,9 +68,18 @@ def build_command_failure_error(
     if mod_match:
         mod_name = mod_match.group(1)
         has_venv = any((workspace_root / name).is_dir() for name in (".venv", "venv"))
-        if has_venv:
+        manifest = _find_dependency_manifest(workspace_root, mod_name)
+        if has_venv and manifest:
             hints.append(
-                f"Module '{mod_name}' was not found; project has a local venv — ensure dependencies are installed there."
+                f"Module '{mod_name}' (listed in {manifest}) was not found; project has a local venv (.venv); ensure dependencies are installed there."
+            )
+        elif has_venv:
+            hints.append(
+                f"Module '{mod_name}' was not found; project has a local venv (.venv); ensure dependencies are installed there."
+            )
+        elif manifest:
+            hints.append(
+                f"Module '{mod_name}' (listed in {manifest}) was not found; verify the active interpreter via get_environment."
             )
         else:
             hints.append(f"Module '{mod_name}' was not found; verify the active interpreter via get_environment.")
@@ -75,13 +103,20 @@ class RunCommandTool(BaseTool):
         "properties": {
             "command": {"type": "string", "description": "Shell command"},
             "timeout": {"type": "integer", "description": "Timeout (s)", "default": 120},
+            "background": {"type": "boolean", "description": "Run async", "default": False},
         },
         "required": ["command"],
     }
 
     def run(self, arguments: dict[str, Any], context: Any) -> ToolResult:
         workspace_root = Path(getattr(context, "workspace_root", Path.cwd())).resolve()
-        sandbox = getattr(context, "sandbox", None) or SandboxRunner(workspace_root)
+        max_cap = int(getattr(context, "max_command_timeout_seconds", 600) or 600)
+        default_timeout = int(getattr(context, "default_command_timeout_seconds", 120) or 120)
+        sandbox = getattr(context, "sandbox", None) or SandboxRunner(
+            workspace_root,
+            timeout_seconds=default_timeout,
+            max_timeout_seconds=max_cap,
+        )
         limits = get_tool_limits(context)
 
         command = arguments["command"]
@@ -90,6 +125,25 @@ class RunCommandTool(BaseTool):
                 code="invalid_arguments",
                 message="command must be a non-empty string.",
                 hint="Provide a shell command to run.",
+            )
+
+        if bool(arguments.get("background", False)):
+            bg_mgr = getattr(context, "background_manager", None)
+            if bg_mgr is None:
+                bg_mgr = BackgroundProcessManager(workspace_root)
+                try:
+                    setattr(context, "background_manager", bg_mgr)
+                except Exception:
+                    pass
+            info = bg_mgr.start(command)
+            return ToolResult(
+                content=(
+                    f"Started background process id={info['id']} (pid={info['pid']}): {info['command']}\n"
+                    f"Use read_process_output(id='{info['id']}', since_offset=0) to inspect logs and "
+                    f"stop_process(id='{info['id']}') when done."
+                ),
+                success=True,
+                metadata={"background": True, **info},
             )
 
         res = sandbox.run(
@@ -162,3 +216,80 @@ class RunCommandTool(BaseTool):
             raw_content=raw_content,
             metadata=meta,
         )
+
+
+class ReadProcessOutputTool(BaseTool):
+    name = "read_process_output"
+    description = "Read ring-buffered output from a background process."
+    category = "read"
+    parameters = {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "description": "Process id"},
+            "since_offset": {"type": "integer", "description": "Char offset", "default": 0},
+        },
+        "required": ["id"],
+    }
+
+    def run(self, arguments: dict[str, Any], context: Any) -> ToolResult:
+        proc_id = str(arguments.get("id", "")).strip()
+        since = int(arguments.get("since_offset", 0) or 0)
+        bg_mgr = getattr(context, "background_manager", None)
+        if bg_mgr is None:
+            return ToolResult.failure(
+                code="not_found",
+                message=f"No background processes active in this session (id='{proc_id}').",
+                hint="Start a background process first via run_command(background=true).",
+            )
+        res = bg_mgr.read_output(proc_id, since_offset=since)
+        if res is None:
+            return ToolResult.failure(
+                code="not_found",
+                message=f"Unknown background process id '{proc_id}'.",
+                hint="Check active ids via the return value of run_command(background=true).",
+            )
+        text, next_offset, running, rc = res
+        status = "running" if running else f"exited(code={rc})"
+        header = f"[{proc_id} | {status} | next_offset={next_offset}]"
+        body = text.strip() or "(no new output)"
+        return ToolResult(
+            content=f"{header}\n{body}",
+            success=True,
+            exit_code=rc,
+            metadata={"id": proc_id, "next_offset": next_offset, "running": running},
+        )
+
+
+class StopProcessTool(BaseTool):
+    name = "stop_process"
+    description = "Stop a running session background process tree."
+    category = "read"
+    parameters = {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "description": "Process id"},
+        },
+        "required": ["id"],
+    }
+
+    def run(self, arguments: dict[str, Any], context: Any) -> ToolResult:
+        proc_id = str(arguments.get("id", "")).strip()
+        bg_mgr = getattr(context, "background_manager", None)
+        if bg_mgr is None:
+            return ToolResult.failure(
+                code="not_found",
+                message=f"No background processes active in this session (id='{proc_id}').",
+                hint="Start a background process first via run_command(background=true).",
+            )
+        stopped = bg_mgr.stop(proc_id)
+        if stopped is None:
+            return ToolResult.failure(
+                code="not_found",
+                message=f"Unknown background process id '{proc_id}'.",
+                hint="Pass a valid process id returned by run_command(background=true).",
+            )
+        exit_code, tail = stopped
+        msg = f"Stopped background process '{proc_id}' (exit_code={exit_code})."
+        if tail.strip():
+            msg += f"\nRecent output:\n{tail.strip()}"
+        return ToolResult(content=msg, success=True, exit_code=exit_code, metadata={"id": proc_id})

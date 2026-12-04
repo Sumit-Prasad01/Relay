@@ -352,13 +352,15 @@ The `CommandPolicy` engine classifies shell commands using lexical parsing rathe
 - **Destructive**: `rm`, `del`, `format`, `dropdb`, `git reset --hard`, `git push --force`.
 - **Privileged**: `sudo`, `chmod`, `chown`, `systemctl`, `reg`.
 
-### 6.3 Platform-Native Sandbox Runners
+### 6.3 Platform-Native Sandbox Runners & Background Processes
 
 | OS | Sandbox Isolation Mechanism | Default Boundaries |
 | :--- | :--- | :--- |
-| **Windows** | Git Bash / PowerShell + Process Trees + Workspace `.venv` Priority | Normalizes Windows backslash paths to forward slashes for Git Bash (`normalize_windows_paths_for_bash`), prioritizes workspace `.venv/Scripts`, kills child process trees via `taskkill /F /T`. |
-| **Linux** | Bubblewrap (`bwrap`) Namespaces | Unshared network namespace (`--unshare-net`), read-only root mounts, isolated `/tmp`, restricted writable workspace. |
-| **macOS** | Seatbelt Sandbox Profiles (`sandbox-exec`) | Fine-grained Seatbelt profiles blocking unrequested file writes and outbound network sockets. |
+| **Windows** | Git Bash / PowerShell + Process Trees + Workspace `.venv` Priority | Normalizes Windows backslash paths to forward slashes for Git Bash (`normalize_windows_paths_for_bash`), prioritizes workspace `.venv/Scripts`, closes stdin (`DEVNULL`) with non-interactive env defaults, kills child process trees via `taskkill /F /T`. |
+| **Linux** | Bubblewrap (`bwrap`) / Process Groups + Workspace `.venv` Priority | New session process groups (`start_new_session=True`), `SIGTERM`/`SIGKILL` tree cleanup on timeout or cancel, closed stdin (`DEVNULL`), non-interactive env defaults. |
+| **macOS** | Seatbelt Profiles / Process Groups + Workspace `.venv` Priority | New session process groups (`start_new_session=True`), `SIGTERM`/`SIGKILL` tree cleanup on timeout or cancel, closed stdin (`DEVNULL`), non-interactive env defaults. |
+
+- **Long-Running & Background Commands**: `run_command(timeout?)` clamps per-command timeouts (`120s` default, `600s` max cap), kills timed-out trees and returns partial output + hints. `run_command(background=true)` starts session-managed processes via `BackgroundProcessManager` with capped `200 KB` ring buffers (`read_process_output`, `stop_process`) that inherit the underlying command's permission class and terminate automatically on cancellation or session exit.
 
 ### 6.4 Scoped Approvals, Deny Rules & Secret Redaction
 
@@ -551,6 +553,8 @@ erDiagram
         string id PK
         string session_id
         string correlation_id
+        string parent_correlation_id
+        integer seq
         string event_type
         string payload
         string created_at
@@ -619,6 +623,7 @@ sequenceDiagram
 | **Persistence** | SQLite with WAL Mode | Flat JSONL files / Postgres | ACID compliance, zero external server dependencies, immediate indexed query performance, foreign key integrity, turn-level `/undo`, `/rewind`, and crash-safe resume (`validate_and_repair_history`). |
 | **Secret Storage** | OS Keyring (`keyring` lib) | Plaintext `.env` files | High security standard across Windows Credential Locker, macOS Keychain, and Linux SecretService. |
 | **Snapshots & Undo** | Content-addressed `.relay/snapshots/` blobs + `file_changes` | In-memory only diffs | Byte-for-byte CRLF/LF rollback, newly-created file deletion on undo, conflict detection via `after_hash`, optional `refs/relay/<session>/start` git safety ref. |
+| **Observability & Hygiene** | Structured `events` (`correlation_id`, `parent_correlation_id`, `seq`), `/trace`, `/why`, `redact_secrets_recursive` | Ad-hoc logs without trace correlation | Deterministic turn/subagent causality reconstruction (`relay trace <id> [--json]`), explainable permissions, optional `[pricing]`, and uniform redaction across logs, events, `/export`, and cassettes. |
 | **Headless / CI Mode** | `relay ask --output-format json\|stream-json` + `--allow`/`--deny` | TTY-only prompts | Non-TTY auto-denies unapproved actions without hanging; deterministic exit codes (`0`, `1`, `2`, `3`, `130`). |
 | **Context Retrieval**| Tree-sitter AST + BM25 | External Vector DB (Chroma, Pinecone) | Lightweight, instantaneous startup, zero API embedding costs, exact symbol matches for codebases. |
 | **Tool Execution** | In-process Registry + OS Sandbox | Container-only (Docker) | Instant execution without Docker overhead, while providing container modes when explicitly requested. |

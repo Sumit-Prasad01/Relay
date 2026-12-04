@@ -33,9 +33,9 @@ def test_tool_schema_token_snapshot_and_guidance(tmp_path: Path):
     per_tool = {s.name: estimate_tokens(json.dumps(s.model_dump())) for s in schemas}
     total_tokens = sum(per_tool.values())
 
-    # Baseline before Phase 8 was 1,975 tokens across 20 tools; Phase 8 keeps 22 tools under 1,780 tokens.
-    assert len(schemas) == 22
-    assert total_tokens <= 1780, f"Tool schema regression: total_tokens={total_tokens} breakdown={per_tool}"
+    # Baseline before Phase 8 was 1,975 tokens across 20 tools; Phase 8 keeps 24 tools under 1,960 tokens.
+    assert len(schemas) == 24
+    assert total_tokens <= 1960, f"Tool schema regression: total_tokens={total_tokens} breakdown={per_tool}"
     assert per_tool["search_code"] <= 200
     assert per_tool["edit_file"] <= 130
 
@@ -44,6 +44,8 @@ def test_tool_schema_token_snapshot_and_guidance(tmp_path: Path):
     assert "uniquely" in by_name["edit_file"].description.lower()
     assert "load_skill" in by_name
     assert "delegate" in by_name
+    assert "read_process_output" in by_name
+    assert "stop_process" in by_name
 
 
 @pytest.mark.asyncio
