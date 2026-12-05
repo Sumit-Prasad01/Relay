@@ -14,7 +14,7 @@ class AgentConfig(BaseModel):
     max_parallel_tools: int = Field(default=4, ge=1, le=16)
     max_parallel_subagents: int = Field(default=2, ge=1, le=8)
     subagent_summary_max_tokens: int = Field(default=1500, ge=200, le=6000)
-    max_context_tokens: int = Field(default=128000, ge=1000)
+    max_context_tokens: int = Field(default=1_000_000, ge=1000)
     max_turn_spend_tokens: int = Field(default=1_500_000, ge=0)
     stream: bool = True
     verify_before_finish: bool = True

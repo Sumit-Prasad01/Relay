@@ -432,7 +432,7 @@ class ContextCompactor:
         elision_config: Optional[ElisionConfig] = None,
         todos: Optional[List[Dict[str, str]]] = None,
         changed_files: Optional[List[str]] = None,
-        max_context_tokens: int = 128000,
+        max_context_tokens: int = 1_000_000,
     ) -> CompactionResult:
         """
         Compact history with an LLM Compactor over ONLY the pre-elided middle segment.

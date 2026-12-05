@@ -21,7 +21,7 @@ _INJECTED_BLOCK_RE = re.compile(
 
 @dataclass
 class TokenBudget:
-    max_context_tokens: int = 128_000
+    max_context_tokens: int = 1_000_000
     reserved_output_tokens: int = 4_096
     reserved_headroom_tokens: int = 2_000
     discovery_max_pct: float = 0.04

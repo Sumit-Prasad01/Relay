@@ -14,7 +14,7 @@ Relay understands existing codebases, plans and executes engineering tasks, runs
 - **Mid-Session Model Switching (`/model`):** Switch providers, API keys, or models seamlessly mid-conversation with automatic SQLite session updates.
 - **Local-First & Private:** Source files, command execution, SQLite history, and OS keyring credentials remain strictly on your local machine.
 - **Robust Security & Permissions:** 4 permission modes (`plan`, `ask`, `auto-edit`, `full-auto`), path-traversal protection, lexical command risk classification, and pre-write snapshots with unified diffs.
-- **Resilient Runtime & Workspace Awareness:** Automatic workspace `.venv`/`venv` priority and Windows path normalization in Git Bash, duplicate tool-call protection, provider JSON error self-correction, and a **128k (`128,000`)** default session token budget.
+- **Resilient Runtime & Workspace Awareness:** Automatic workspace `.venv`/`venv` priority and Windows path normalization in Git Bash, duplicate tool-call protection, provider JSON error self-correction, and a **1M (`1,000,000`)** default session token budget.
 - **Extensible:** Model Context Protocol (MCP) stdio client, `.agents/skills` discovery, and configurable lifecycle hooks.
 
 ---
@@ -36,6 +36,13 @@ python -m venv .venv
 # macOS / Linux:        source .venv/bin/activate
 
 pip install -e ".[dev]"
+```
+
+### Build & Install Standalone Windows `.exe` (Optional)
+```powershell
+pip install pyinstaller
+.\scripts\build_exe.ps1          # Builds dist\relay.exe (or pass -OneDir)
+.\scripts\install_windows.ps1    # Installs to %LOCALAPPDATA%\Programs\Relay and adds to User PATH
 ```
 
 ### Verify Environment
@@ -144,7 +151,7 @@ Relay resolves configuration in strict precedence order:
 
 Protected paths (`deny_paths` such as `.env`, `*.pem`, `~/.ssh/**`, `~/.aws/**`) are blocked across all modes (with `.env.example`/`.env.sample`/`.env.template` readable), tool outputs redact detected credentials by default (`security.redact_tool_secrets`), and MCP server calls prompt with the server name unless explicitly trusted (`[security] trusted_mcp_servers` or `[security.mcp_servers.<name>] trusted = true`).
 
-Default session token budget is `128,000` (`[agent].max_context_tokens` in config). All persisted logs (including `--debug` headers), SQLite events, `/export` transcripts, and `RecordingProvider` cassettes redact detected API keys and bearer secrets. Workspace-level hooks (`.relay/hooks.toml` or `[hooks]`) and skills (`.agents/skills/`, `.relay/skills/`) require one-time user trust confirmation stored outside the workspace (re-prompted on content change), run with secret env variables stripped, and validate skill `allowed_tools` against the active permission mode. `relay doctor` reports model capabilities, config safety warnings, `rg` presence, and actual host sandbox availability.
+Default session token budget is `1,000,000` / 1M (`[agent].max_context_tokens` in config, intersected with the active model's capability window). All persisted logs (including `--debug` headers), SQLite events, `/export` transcripts, and `RecordingProvider` cassettes redact detected API keys and bearer secrets. Workspace-level hooks (`.relay/hooks.toml` or `[hooks]`) and skills (`.agents/skills/`, `.relay/skills/`) require one-time user trust confirmation stored outside the workspace (re-prompted on content change), run with secret env variables stripped, and validate skill `allowed_tools` against the active permission mode. `relay doctor` reports model capabilities, config safety warnings, `rg` presence, and actual host sandbox availability.
 
 ### On-Demand Subagent Delegation (`delegate`)
 
@@ -159,7 +166,7 @@ Relay routes compaction through `[context.compaction]` (the sole auxiliary LLM c
 
 ```toml
 [agent]
-max_context_tokens = 128000
+max_context_tokens = 1000000
 max_turn_spend_tokens = 1500000          # 0 disables
 tool_turn_max_output_tokens = 4096       # bounded by 15% context reserve
 # max_output_tokens = 8192               # optional explicit override

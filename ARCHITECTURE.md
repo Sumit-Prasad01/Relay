@@ -234,7 +234,7 @@ The runtime enforces deterministic guardrails configured via `StopConditionEvalu
 1. **Iteration Limit**: Caps execution at `max_iterations` (default: `30`) to prevent infinite reasoning loops.
 2. **Tool Call Limit**: Restricts cumulative tool calls per user turn (`max_tool_calls`, default: `100`).
 3. **Timeout Limit**: Wall-clock timeout (`task_timeout_seconds`, default: `1800` seconds) terminating unresponsive operations.
-4. **Token Budget Limit**: Monitors prompt and completion tokens against `max_context_tokens` (default: **`128,000`** / 128k).
+4. **Token Budget Limit**: Monitors prompt and completion tokens against `min(max_context_tokens, model.max_context_tokens)` (default session limit: **`1,000,000`** / 1M tokens).
 5. **Repetitive Tool-Loop Breaker, Parallel Read Batching & Read Cache**: Deduplicates identical batch calls, executes independent read-only tool batches concurrently via `asyncio.gather` (bounded by `max_parallel_tools`, preserving exact call order while keeping approvals/mutations sequential), caches unchanged read-only calls per turn with targeted path invalidation on `write_file`/`edit_file`/`multi_edit`/`apply_patch` and full invalidation after non-read-only `run_command`/`run_tests`, caps tool-turn `max_output_tokens` at `min(15% window reserve, agent.tool_turn_max_output_tokens, model.max_output_tokens)` unless overridden or bumped on `finish_reason="length"`, and halts cleanly (`repetitive_tool_loop`) after 2 consecutive all-duplicate iterations.
 6. **Cancellation Signal**: `asyncio.Event` / `KeyboardInterrupt` enabling safe cancellation (`state.is_cancelled`).
 
