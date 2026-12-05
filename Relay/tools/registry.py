@@ -265,6 +265,15 @@ class ToolRegistry:
                 sub_role = getattr(context, "subagent_role", None)
                 base_reason = reason or f"Approve {name}"
                 prompt_reason = f"[Subagent: {sub_role}] {base_reason}" if sub_role else base_reason
+                hook_disp = getattr(context, "hook_dispatcher", None)
+                if hook_disp is not None:
+                    from Relay.integrations.hooks import HookType
+
+                    hook_disp.dispatch(
+                        HookType.PERMISSION_REQUEST,
+                        context={"session_id": sess_id, "tool": name, "risk": eval_info["risk"]},
+                        payload={"tool": name, "arguments": arguments, "target": target, "mode": eval_info["mode"]},
+                    )
                 with ApprovalHandler.scope_policy(allow_persist=can_persist, suggested_rule=rule_sig):
                     decision = ApprovalHandler.request_approval(prompt_reason, target)
                 if isinstance(decision, bool):

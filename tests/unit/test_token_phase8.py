@@ -237,7 +237,8 @@ def test_mcp_config_threshold_warning_and_slash_mcp_toggle(tmp_path: Path, caplo
 
 
 @pytest.mark.asyncio
-async def test_skills_metadata_only_prompt_cap_load_skill_tool_and_explicit_mention(tmp_path: Path):
+async def test_skills_metadata_only_prompt_cap_load_skill_tool_and_explicit_mention(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("RELAY_CONFIG_DIR", str(tmp_path / "_relay_user_cfg"))
     skills_root = tmp_path / ".agents" / "skills"
     for idx in range(6):
         sdir = skills_root / f"skill-{idx:02d}"
@@ -270,16 +271,19 @@ async def test_skills_metadata_only_prompt_cap_load_skill_tool_and_explicit_ment
     assert "<skills>" in sys_prompt
     assert "SECRET_SKILL_BODY_00" not in sys_prompt
 
-    # load_skill tool loads full body on demand & handles unknown skills cleanly
+    # load_skill tool loads full body on demand (once workspace skills are trusted) & handles unknown skills cleanly
     reg = create_default_registry(PermissionManager(tmp_path, mode="plan"))
     ctx = ToolExecutionContext(workspace_root=tmp_path, session_id="s-skill", session_store=None, snapshots=None)
-    loaded = reg.execute("load_skill", {"name": "skill-02"}, ctx)
-    assert loaded.success is True
-    assert "SECRET_SKILL_BODY_02" in loaded.content
+    from Relay.security.approval import ApprovalHandler
 
-    missing = reg.execute("load_skill", {"name": "no-such-skill"}, ctx)
-    assert missing.success is False
-    assert "skill-00" in missing.content
+    with patch.object(ApprovalHandler, "request_approval", return_value=True):
+        loaded = reg.execute("load_skill", {"name": "skill-02"}, ctx)
+        assert loaded.success is True
+        assert "SECRET_SKILL_BODY_02" in loaded.content
+
+        missing = reg.execute("load_skill", {"name": "no-such-skill"}, ctx)
+        assert missing.success is False
+        assert "skill-00" in missing.content
 
     # Explicit user mention @skill-01 injects full body in volatile turn message without bloating system prompt
     db = Database(tmp_path / "skills.db")

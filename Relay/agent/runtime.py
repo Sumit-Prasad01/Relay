@@ -13,6 +13,7 @@ from Relay.app import AppContext, create_app_context
 from Relay.context.builder import ContextBuilder
 from Relay.context.tokenizer import TokenBudget
 from Relay.providers.base import ModelMessage
+from Relay.integrations.hooks import HookDispatcher, HookType
 from Relay.providers.factory import create_provider
 from Relay.security.permissions import PermissionManager
 from Relay.security.sandbox import BackgroundProcessManager
@@ -85,6 +86,7 @@ class AgentRuntime:
             workspace_root=self.workspace_root,
             max_buffer_bytes=self.config.terminal.background_buffer_bytes,
         )
+        self.hook_dispatcher = HookDispatcher.from_workspace(self.workspace_root, config=self.config)
 
         # 5. Base system prompt
         prompts_dir = Path(__file__).parent / "prompts"
@@ -121,6 +123,10 @@ class AgentRuntime:
                 "workspace": str(self.workspace_root),
             },
             session_id=session_id,
+        )
+        self.hook_dispatcher.dispatch(
+            HookType.SESSION_START,
+            context={"session_id": session_id, "provider": selected_provider, "model": selected_model},
         )
 
         return AgentState(
@@ -230,6 +236,7 @@ class AgentRuntime:
             config=self.config,
             base_system_prompt=self.base_system_prompt,
             background_manager=self.background_manager,
+            hook_dispatcher=self.hook_dispatcher,
         )
 
         try:

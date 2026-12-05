@@ -15,6 +15,7 @@ from Relay.providers.base import (
     ProviderHealth,
     ToolCall,
     UsageInfo,
+    strip_reasoning_blocks,
 )
 from Relay.providers.capabilities import CapabilityRegistry
 from Relay.providers.text_tool_protocol import (
@@ -113,8 +114,9 @@ class AnthropicProvider(BaseProvider):
                 _append_normalized("user", [block], is_tool_result=True)
             elif m.role == "assistant" and m.tool_calls:
                 content_blocks: List[Dict[str, Any]] = []
-                if m.content:
-                    content_blocks.append({"type": "text", "text": m.content})
+                clean_text = strip_reasoning_blocks(m.content)
+                if clean_text:
+                    content_blocks.append({"type": "text", "text": clean_text})
                 for tc in m.tool_calls:
                     content_blocks.append({
                         "type": "tool_use",
@@ -123,6 +125,10 @@ class AnthropicProvider(BaseProvider):
                         "input": tc.parsed_arguments(),
                     })
                 _append_normalized("assistant", content_blocks)
+            elif m.role == "assistant":
+                clean_text = strip_reasoning_blocks(m.content)
+                if clean_text:
+                    _append_normalized(m.role, clean_text)
             else:
                 _append_normalized(m.role, m.content)
 

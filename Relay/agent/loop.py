@@ -27,6 +27,7 @@ from Relay.context.project import ProjectDiscovery
 from Relay.context.tokenizer import TokenEstimator
 from Relay.providers.base import LLMProvider, ModelRequest, ToolCall, UsageInfo
 from Relay.providers.factory import create_provider
+from Relay.security.command_policy import CommandPolicy, CommandRisk
 from Relay.security.injection import detect_prompt_injection, is_untrusted_source
 from Relay.security.permissions import PermissionAction
 from Relay.security.snapshots import SnapshotManager
@@ -70,6 +71,7 @@ class ToolExecutionContext:
     sandbox: Optional[Any] = None
     default_command_timeout_seconds: int = 120
     max_command_timeout_seconds: int = 600
+    hook_dispatcher: Optional[Any] = None
 
 
 class AgentLoop:
@@ -89,6 +91,7 @@ class AgentLoop:
         subagent_role: Optional[str] = None,
         background_manager: Optional[Any] = None,
         parent_correlation_id: Optional[str] = None,
+        hook_dispatcher: Optional[Any] = None,
     ):
         self.provider = provider
         self.tool_registry = tool_registry
@@ -102,6 +105,7 @@ class AgentLoop:
         self.subagent_role = subagent_role
         self.background_manager = background_manager
         self.parent_correlation_id = parent_correlation_id
+        self.hook_dispatcher = hook_dispatcher
 
     async def run_turn(
         self,
@@ -155,6 +159,35 @@ class AgentLoop:
             if self.tool_registry.permission_manager is not None
             else self.config.permission_mode
         )
+        from Relay.integrations.hooks import HookDispatcher, HookType
+
+        active_hooks = self.hook_dispatcher or HookDispatcher.from_workspace(
+            state.workspace_root,
+            config=self.config,
+        )
+        prompt_hook_out = active_hooks.dispatch(
+            HookType.USER_PROMPT_SUBMIT,
+            context={"session_id": state.session_id, "turn": state.turn_count},
+            payload={"prompt": user_input},
+        )
+        if prompt_hook_out.blocked:
+            block_msg = prompt_hook_out.reason or "Prompt blocked by user_prompt_submit hook."
+            _record_trace("stop", {"reason": "hook_blocked", "message": block_msg, "turn": state.turn_count})
+            yield AgentEvent(
+                event_type="error",
+                session_id=state.session_id,
+                turn=state.turn_count,
+                error=block_msg,
+            )
+            return
+        prompt_hook_context: Optional[str] = prompt_hook_out.additional_context
+        if prompt_hook_out.tainted and self.config.security.prompt_injection_hardening and self.config.security.taint_gating:
+            state.set_taint(
+                reason="user_prompt_submit hook output",
+                source="hook:user_prompt_submit",
+                ttl_iterations=self.config.security.taint_ttl_iterations,
+            )
+
         from Relay.security.sandbox import SandboxRunner
 
         sandbox_runner = SandboxRunner(
@@ -190,6 +223,7 @@ class AgentLoop:
             sandbox=sandbox_runner,
             default_command_timeout_seconds=self.config.terminal.timeout_seconds,
             max_command_timeout_seconds=self.config.terminal.max_command_timeout_seconds,
+            hook_dispatcher=active_hooks,
         )
 
         # 2. Agent cycle
@@ -215,6 +249,71 @@ class AgentLoop:
         }
         mutating_tools = {"write_file", "edit_file", "multi_edit", "apply_patch", "run_command", "git_commit", "git_branch", "run_tests"}
         read_cache: Dict[Tuple[str, str], str] = {}
+        workspace_aggregate_tools = {
+            "list_files",
+            "find_files",
+            "search_code",
+            "git_status",
+            "git_diff",
+            "diagnose_project",
+            "get_diagnostics",
+        }
+
+        def _norm_path(raw_path: Any) -> Optional[Path]:
+            if not raw_path or not isinstance(raw_path, str):
+                return None
+            try:
+                p = Path(raw_path.strip())
+                return (p if p.is_absolute() else (state.workspace_root / p)).resolve()
+            except Exception:
+                return None
+
+        def _invalidate_read_cache_for_paths(paths: set[Path]) -> None:
+            for key in list(read_cache.keys()):
+                t_name, canon_args = key
+                if t_name in workspace_aggregate_tools:
+                    del read_cache[key]
+                    continue
+                if t_name == "read_file":
+                    if not paths:
+                        del read_cache[key]
+                        continue
+                    try:
+                        cached_p = _norm_path(json.loads(canon_args).get("path"))
+                    except Exception:
+                        cached_p = None
+                    if cached_p is None or cached_p in paths:
+                        del read_cache[key]
+
+        def _extract_affected_paths(tool_name: str, tool_args: Dict[str, Any]) -> Optional[set[Path]]:
+            if tool_name in ("write_file", "edit_file"):
+                np = _norm_path(tool_args.get("path") or tool_args.get("file"))
+                return {np} if np is not None else None
+            if tool_name == "multi_edit":
+                found: set[Path] = set()
+                for item in tool_args.get("edits") or []:
+                    if isinstance(item, dict):
+                        np = _norm_path(item.get("path") or item.get("file"))
+                        if np is not None:
+                            found.add(np)
+                return found or None
+            if tool_name == "apply_patch":
+                found = set()
+                direct = _norm_path(tool_args.get("path") or tool_args.get("file"))
+                if direct is not None:
+                    found.add(direct)
+                patch_txt = str(tool_args.get("patch") or tool_args.get("diff") or "")
+                for line in patch_txt.splitlines():
+                    if line.startswith(("+++ ", "--- ")):
+                        cand = line[4:].strip().split("\t", 1)[0]
+                        if cand.startswith(("a/", "b/")):
+                            cand = cand[2:]
+                        if cand and cand != "/dev/null":
+                            np = _norm_path(cand)
+                            if np is not None:
+                                found.add(np)
+                return found or None
+            return None
         failed_calls: set[Tuple[str, str]] = set()
         seen_unique_calls: set[Tuple[str, str]] = set()
         elision_state = ElisionState()
@@ -285,6 +384,11 @@ class AgentLoop:
 
         async def _perform_compaction(emergency: bool = False) -> Optional[AgentEvent]:
             nonlocal elision_state
+            active_hooks.dispatch(
+                HookType.PRE_COMPACT,
+                context={"session_id": state.session_id, "turn": state.turn_count, "emergency": emergency},
+                payload={"iteration": state.iteration_count, "messages": len(state.messages)},
+            )
             comp_cfg = self.config.context.compaction
             max_ctx = self.config.agent.max_context_tokens
             before_len = len(state.messages)
@@ -486,10 +590,24 @@ class AgentLoop:
             if retrieved_block:
                 extra_blocks.append(retrieved_block)
             if turn_iter == 0:
+                if prompt_hook_context:
+                    extra_blocks.append(prompt_hook_context)
                 skill_mgr = getattr(self.context_builder, "skill_manager", None)
                 if skill_mgr is not None:
                     for mentioned_skill in skill_mgr.detect_explicit_mentions(user_input):
-                        extra_blocks.append(skill_mgr.format_skill_body(mentioned_skill))
+                        checked_skill, skill_err = skill_mgr.load_skill_checked(
+                            mentioned_skill.name,
+                            permission_mode=perm_mode,
+                            tool_registry=self.tool_registry,
+                            require_trust=True,
+                        )
+                        if checked_skill is not None and skill_err is None:
+                            extra_blocks.append(skill_mgr.format_skill_body(checked_skill))
+                        elif skill_err:
+                            _record_trace(
+                                "skill_rejected",
+                                {"skill": mentioned_skill.name, "reason": skill_err, "mode": perm_mode},
+                            )
             volatile_context = self.context_builder.build_volatile_context(
                 changed_files=state.changed_files,
                 extra_blocks=extra_blocks or None,
@@ -524,12 +642,37 @@ class AgentLoop:
                 exclude_tools={"delegate"} if self.delegation_depth >= 1 else None,
             )
 
+            reserve_15pct = max(1024, int(max_ctx * 0.15))
+            model_caps = None
+            caps_fn = getattr(active_provider, "get_capabilities", None)
+            if callable(caps_fn):
+                try:
+                    model_caps = caps_fn(state.model_name)
+                except Exception:
+                    model_caps = None
+            model_out_cap = getattr(model_caps, "max_output_tokens", None) if model_caps is not None else None
+
+            if output_tokens_override is not None:
+                req_max_output: Optional[int] = output_tokens_override
+            elif self.config.agent.max_output_tokens is not None:
+                req_max_output = self.config.agent.max_output_tokens
+            elif tool_schemas:
+                tool_cap = self.config.agent.tool_turn_max_output_tokens or 4096
+                cap_candidates = [reserve_15pct, tool_cap]
+                if isinstance(model_out_cap, int) and model_out_cap > 0:
+                    cap_candidates.append(model_out_cap)
+                if self.delegation_depth >= 1:
+                    cap_candidates.append(max(1024, self.config.agent.subagent_summary_max_tokens * 2))
+                req_max_output = min(cap_candidates)
+            else:
+                req_max_output = None
+
             req = ModelRequest(
                 model=state.model_name,
                 messages=fitted_messages,
                 tools=tool_schemas if tool_schemas else None,
                 temperature=0.2,
-                max_output_tokens=output_tokens_override,
+                max_output_tokens=req_max_output,
                 timeout=float(self.config.terminal.timeout_seconds),
                 provider_options={"session_id": state.session_id},
             )
@@ -1050,6 +1193,11 @@ class AgentLoop:
                         "tool_calls": turn_tool_calls,
                     },
                 )
+                active_hooks.dispatch(
+                    HookType.STOP,
+                    context={"session_id": state.session_id, "turn": state.turn_count, "reason": stop_reason},
+                    payload={"stop_reason": stop_reason, "summary": turn_summary},
+                )
                 _record_trace("turn_completed", turn_summary)
                 yield AgentEvent(
                     event_type="turn_completed",
@@ -1218,6 +1366,59 @@ class AgentLoop:
                         raw_payload=stored_tool["raw_payload"],
                     )
                     continue
+
+                pre_out = active_hooks.dispatch(
+                    HookType.PRE_TOOL_USE,
+                    context={"session_id": state.session_id, "turn": state.turn_count, "tool": tc.name},
+                    payload={"tool": tc.name, "arguments": args},
+                )
+                if pre_out.blocked:
+                    from Relay.tools.base import ToolResult
+
+                    hook_err = pre_out.reason or f"Blocked '{tc.name}' via pre_tool_use hook."
+                    self.session_store.record_tool_call(
+                        session_id=state.session_id,
+                        call_id=call_id,
+                        tool_name=tc.name,
+                        arguments=args,
+                        status="denied",
+                    )
+                    blocked_res = ToolResult.failure(
+                        code="permission_denied",
+                        message=hook_err,
+                        content=hook_err,
+                    )
+                    self.session_store.record_tool_result(
+                        call_id=call_id,
+                        output=blocked_res.content,
+                        exit_code=None,
+                    )
+                    yield AgentEvent(
+                        event_type="tool_call_failed",
+                        session_id=state.session_id,
+                        turn=state.turn_count,
+                        tool_call=tc,
+                        tool_result=blocked_res,
+                        error=hook_err,
+                    )
+                    t_msg = tool_result_message(call_id, blocked_res)
+                    elision_state.denied_call_ids.add(call_id)
+                    state.denied_actions.append(
+                        {"tool": tc.name, "error": "hook_blocked", "target": str(args.get("command") or args.get("path") or ""), "reason": hook_err}
+                    )
+                    state.messages.append(t_msg)
+                    stored_tool = serialize_for_storage(t_msg)
+                    self.session_store.append_message(
+                        session_id=state.session_id,
+                        role=stored_tool["role"],
+                        content=stored_tool["content"],
+                        raw_payload=stored_tool["raw_payload"],
+                    )
+                    continue
+                if pre_out.updated_arguments is not None:
+                    args = dict(pre_out.updated_arguments)
+                    tc.arguments = json.dumps(args)
+                    canonical_key = (tc.name, json.dumps(args, sort_keys=True))
 
                 call_entries.append(
                     {
@@ -1454,13 +1655,40 @@ class AgentLoop:
                             metadata=dict(meta),
                         )
 
+                    executed_ok = tool_result.error not in (
+                        "permission_denied",
+                        "user_denied",
+                        "user_instructed",
+                        "invalid_arguments",
+                        "tool_not_found",
+                    )
                     if tool_result.success:
                         if tc.name in read_only_tools:
                             read_cache[canonical_key] = tool_result.content
+                        elif tc.name in ("write_file", "edit_file", "multi_edit", "apply_patch"):
+                            affected = _extract_affected_paths(tc.name, args)
+                            if affected:
+                                _invalidate_read_cache_for_paths(affected)
+                            else:
+                                read_cache.clear()
+                            failed_calls.clear()
+                        elif tc.name == "run_command":
+                            cmd_str = str(args.get("command") or "").strip()
+                            cmd_risk, _ = CommandPolicy.classify(cmd_str)
+                            if cmd_risk != CommandRisk.READ_ONLY:
+                                read_cache.clear()
+                                failed_calls.clear()
                         elif tc.name in mutating_tools:
                             read_cache.clear()
                             failed_calls.clear()
                     else:
+                        if executed_ok and tc.name == "run_command":
+                            cmd_str = str(args.get("command") or "").strip()
+                            cmd_risk, _ = CommandPolicy.classify(cmd_str)
+                            if cmd_risk != CommandRisk.READ_ONLY:
+                                read_cache.clear()
+                        elif executed_ok and tc.name in ("run_tests", "apply_patch", "multi_edit"):
+                            read_cache.clear()
                         if tool_result.error == "user_instructed":
                             elision_state.instructed_call_ids.add(call_id)
                         elif tool_result.error in ("user_denied", "permission_denied"):
@@ -1585,6 +1813,42 @@ class AgentLoop:
                                 {
                                     "reason": reason,
                                     "source": tc.name,
+                                    "call_id": call_id,
+                                    "ttl_iterations": sec_cfg.taint_ttl_iterations,
+                                },
+                            )
+
+                    post_out = active_hooks.dispatch(
+                        HookType.POST_TOOL_USE,
+                        context={
+                            "session_id": state.session_id,
+                            "turn": state.turn_count,
+                            "tool": tc.name,
+                            "success": tool_result.success,
+                        },
+                        payload={
+                            "tool": tc.name,
+                            "arguments": args,
+                            "success": tool_result.success,
+                            "exit_code": tool_result.exit_code,
+                        },
+                    )
+                    if post_out.additional_context:
+                        tool_result.content = f"{tool_result.content}\n{post_out.additional_context}".strip()
+                        if taint_enabled and post_out.tainted:
+                            reason = "post_tool_use hook output"
+                            state.set_taint(
+                                reason=reason,
+                                source=f"hook:{tc.name}",
+                                ttl_iterations=sec_cfg.taint_ttl_iterations,
+                            )
+                            tainted_in_iter = True
+                            tool_exec_context.tainted = True
+                            _record_trace(
+                                "taint_set",
+                                {
+                                    "reason": reason,
+                                    "source": f"hook:{tc.name}",
                                     "call_id": call_id,
                                     "ttl_iterations": sec_cfg.taint_ttl_iterations,
                                 },

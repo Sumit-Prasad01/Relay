@@ -17,6 +17,7 @@ from Relay.providers.base import (
     ProviderHealth,
     ToolCall,
     UsageInfo,
+    strip_reasoning_blocks,
 )
 from Relay.providers.capabilities import CapabilityRegistry
 from Relay.providers.text_tool_protocol import (
@@ -125,7 +126,8 @@ class OpenAICompatibleProvider(BaseProvider):
 
         payload = []
         for m in normalized_msgs:
-            msg_dict: Dict[str, Any] = {"role": m.role, "content": m.content}
+            content_val = strip_reasoning_blocks(m.content) if m.role == "assistant" else m.content
+            msg_dict: Dict[str, Any] = {"role": m.role, "content": content_val}
             if m.role == "tool" and m.tool_call_id:
                 msg_dict["tool_call_id"] = m.tool_call_id
             if m.role == "assistant" and m.tool_calls:

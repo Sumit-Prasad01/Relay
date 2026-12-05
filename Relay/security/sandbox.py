@@ -39,6 +39,48 @@ NON_INTERACTIVE_ENV: Dict[str, str] = {
 }
 
 
+def get_sandbox_status(sandbox_mode: str = "restricted") -> Dict[str, Any]:
+    """Report actual host sandbox isolation capability without implying inactive isolation."""
+    plat = sys.platform
+    if sandbox_mode == "none":
+        return {
+            "sandboxed": False,
+            "mechanism": "disabled (sandbox=none)",
+            "summary": "Unsandboxed (terminal.sandbox=none; permission prompts enforce gates)",
+        }
+    if plat.startswith("linux"):
+        bwrap = shutil.which("bwrap")
+        if bwrap:
+            return {
+                "sandboxed": True,
+                "mechanism": f"bubblewrap ({bwrap})",
+                "summary": f"Bubblewrap available ({bwrap}); commands isolated per process group",
+            }
+        return {
+            "sandboxed": False,
+            "mechanism": "unsandboxed host subprocesses (bwrap not found)",
+            "summary": "Unsandboxed host subprocesses (bwrap unavailable; permission prompts enforce gates)",
+        }
+    if plat == "darwin":
+        seatbelt = shutil.which("sandbox-exec")
+        if seatbelt:
+            return {
+                "sandboxed": True,
+                "mechanism": f"sandbox-exec ({seatbelt})",
+                "summary": f"macOS sandbox-exec available ({seatbelt})",
+            }
+        return {
+            "sandboxed": False,
+            "mechanism": "unsandboxed host subprocesses (sandbox-exec not found)",
+            "summary": "Unsandboxed host subprocesses (sandbox-exec unavailable; permission prompts enforce gates)",
+        }
+    return {
+        "sandboxed": False,
+        "mechanism": "unsandboxed host subprocesses (Win32 process-tree + env controls)",
+        "summary": "Unsandboxed host subprocesses (Win32; no OS container/bwrap, permission prompts enforce gates)",
+    }
+
+
 def normalize_windows_paths_for_bash(command: str) -> str:
     """Convert unquoted/double-quoted Windows backslash paths to forward slashes for Git Bash."""
     if "\\" not in command:

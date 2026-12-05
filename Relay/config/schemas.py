@@ -22,6 +22,8 @@ class AgentConfig(BaseModel):
     wrap_up_before_limit_iterations: int = Field(default=2, ge=0, le=10)
     fallback_provider: Optional[str] = None
     fallback_model: Optional[str] = None
+    max_output_tokens: Optional[int] = Field(default=None, ge=256)
+    tool_turn_max_output_tokens: Optional[int] = Field(default=4096, ge=256)
     max_output_tokens_bump: Optional[int] = Field(default=None, ge=256)
 
 
@@ -213,6 +215,18 @@ class WorkflowsConfig(BaseModel):
         return override.strip() if isinstance(override, str) and override.strip() else default_model
 
 
+class HookRuleConfig(BaseModel):
+    event: str
+    command: str
+    timeout_seconds: int = Field(default=15, ge=1, le=60)
+    matcher: Optional[str] = None
+
+
+class HooksConfig(BaseModel):
+    enabled: bool = True
+    rules: List[HookRuleConfig] = Field(default_factory=list)
+
+
 class RootConfig(BaseModel):
     default_provider: str = "openrouter"
     default_model: str = "anthropic/claude-3.5-sonnet"
@@ -230,3 +244,12 @@ class RootConfig(BaseModel):
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     mcp: MCPConfig = Field(default_factory=MCPConfig)
     workflows: WorkflowsConfig = Field(default_factory=WorkflowsConfig)
+    hooks: HooksConfig = Field(default_factory=HooksConfig)
+
+
+def export_config_json_schema() -> Dict[str, Any]:
+    """Return a JSON Schema document describing config.toml (RootConfig) for editor tooling."""
+    schema = RootConfig.model_json_schema()
+    schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+    schema.setdefault("title", "Relay Configuration (config.toml)")
+    return schema

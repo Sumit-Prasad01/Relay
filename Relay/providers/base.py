@@ -1,6 +1,7 @@
 """Normalized provider contracts and data models (Section 6.1)."""
 
 import json
+import re
 from abc import ABC, abstractmethod
 from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Protocol, runtime_checkable
 from pydantic import BaseModel, Field, field_validator
@@ -9,6 +10,16 @@ from Relay.utils.logging import redact_secrets
 
 
 MessageRole = Literal["system", "user", "assistant", "tool"]
+
+_REASONING_TAG_RE = re.compile(r"<(?:think|thinking)\b[^>]*>.*?</(?:think|thinking)>", re.IGNORECASE | re.DOTALL)
+
+
+def strip_reasoning_blocks(text: str) -> str:
+    """Remove transient reasoning/thinking blocks from prior assistant history messages."""
+    if not isinstance(text, str) or ("<think" not in text.lower()):
+        return text
+    cleaned = _REASONING_TAG_RE.sub("", text).strip()
+    return cleaned
 
 
 class ToolCall(BaseModel):

@@ -1,4 +1,4 @@
-"""On-demand skill loader tool (Token Plan Phase 8.4)."""
+"""On-demand skill loader tool with validation and trust checks (Harness Phase 10.2 & Token Phase 8.4)."""
 
 from __future__ import annotations
 
@@ -31,13 +31,20 @@ class LoadSkillTool(BaseTool):
                 hint="Pass the name of a skill listed in <skills>.",
             )
 
-        mgr = SkillManager(workspace_root)
-        skill = mgr.get_skill(skill_name)
-        if skill is None:
+        perm_mode = str(getattr(context, "permission_mode", "ask") or "ask")
+        trust_store = getattr(context, "skill_trust_store", None)
+        mgr = SkillManager(workspace_root, trust_store=trust_store)
+        skill, err = mgr.load_skill_checked(
+            skill_name,
+            permission_mode=perm_mode,
+            require_trust=True,
+        )
+        if err or skill is None:
             available = ", ".join(s.name for s in mgr.discover_skills()) or "none"
+            code = "permission_denied" if ("not permitted" in (err or "") or "untrusted" in (err or "")) else "not_found"
             return ToolResult.failure(
-                code="not_found",
-                message=f"Skill '{skill_name}' not found.",
+                code=code,
+                message=err or f"Skill '{skill_name}' not found.",
                 hint=f"Available skills: {available}.",
             )
 

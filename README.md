@@ -111,6 +111,11 @@ relay plan "Refactor session database queries"
 
 # Inspect recorded session execution trace timeline or structured JSON
 relay trace <SESSION_ID> [--json]
+
+# Inspect configuration provenance, validate config.toml, or export JSON Schema
+relay config show [--json]
+relay config validate
+relay config schema --out config.schema.json
 ```
 
 #### Headless `relay ask` Exit Codes
@@ -139,7 +144,7 @@ Relay resolves configuration in strict precedence order:
 
 Protected paths (`deny_paths` such as `.env`, `*.pem`, `~/.ssh/**`, `~/.aws/**`) are blocked across all modes (with `.env.example`/`.env.sample`/`.env.template` readable), tool outputs redact detected credentials by default (`security.redact_tool_secrets`), and MCP server calls prompt with the server name unless explicitly trusted (`[security] trusted_mcp_servers` or `[security.mcp_servers.<name>] trusted = true`).
 
-Default session token budget is `128,000` (`[agent].max_context_tokens` in config). All persisted logs (including `--debug` headers), SQLite events, `/export` transcripts, and `RecordingProvider` cassettes redact detected API keys and bearer secrets.
+Default session token budget is `128,000` (`[agent].max_context_tokens` in config). All persisted logs (including `--debug` headers), SQLite events, `/export` transcripts, and `RecordingProvider` cassettes redact detected API keys and bearer secrets. Workspace-level hooks (`.relay/hooks.toml` or `[hooks]`) and skills (`.agents/skills/`, `.relay/skills/`) require one-time user trust confirmation stored outside the workspace (re-prompted on content change), run with secret env variables stripped, and validate skill `allowed_tools` against the active permission mode. `relay doctor` reports model capabilities, config safety warnings, `rg` presence, and actual host sandbox availability.
 
 ### On-Demand Subagent Delegation (`delegate`)
 
@@ -149,19 +154,49 @@ The main loop can delegate bounded subtasks to isolated specialist roles (`analy
 
 Commands run with closed stdin (`DEVNULL`) and non-interactive environment defaults (`CI=1`, `GIT_TERMINAL_PROMPT=0`, `PAGER=cat`, `PIP_NO_INPUT=1`), per-command timeouts (`[terminal].timeout_seconds = 120`, capped at `max_command_timeout_seconds = 600`), process-tree cleanup on timeout/cancel, workspace `.venv` priority with manifest missing-module hints, and session-scoped background processes via `run_command(background=true)`, `read_process_output`, and `stop_process` (listed in `/status`).
 
-### Context Compaction Tuning
+### Context, Token & Output Configuration
+Relay routes compaction through `[context.compaction]` (the sole auxiliary LLM call; no background title/commit LLM calls), strips transient `<think>`/`<thinking>` blocks from prior assistant history across provider adapters, caps tool-heavy turns via `[agent].tool_turn_max_output_tokens`, and performs targeted per-path invalidation on the within-turn read cache.
 
-You can optionally route hard-threshold context compaction (`75%` default; `60%` soft elision) to a fast, lower-cost model in `config.toml`:
 ```toml
+[agent]
+max_context_tokens = 128000
+max_turn_spend_tokens = 1500000          # 0 disables
+tool_turn_max_output_tokens = 4096       # bounded by 15% context reserve
+# max_output_tokens = 8192               # optional explicit override
+# max_output_tokens_bump = 8192          # retry cap after finish_reason="length"
+
+[context]
+auto_retrieval = "first_iteration"       # off | first_iteration | every_iteration
+discovery_max_tokens = 4000
+retrieval_max_tokens = 8000
+max_skills_tokens = 300
+
+[context.elision]
+enabled = true
+keep_recent_messages = 8
+elide_min_chars = 600
+elide_batch_size = 6
+
 [context.compaction]
 soft_threshold = 0.60
 hard_threshold = 0.75
 min_gap_iterations = 5
+max_summary_tokens = 1500
 # Optional faster/cheaper compactor model:
 # provider = "groq"
 # model = "llama-3.1-8b-instant"
+
+[tools.limits]
+read_file_default_lines = 250
+search_max_matches = 50
+command_max_chars = 20000
+test_max_chars = 15000
+line_max_width = 400
+
+[providers.anthropic]
+prompt_caching = true
 ```
-If omitted, Relay uses the active session provider/model, and always falls back cleanly to non-LLM truncation on compactor failure or context-length overflow.
+If `[context.compaction]` omits `provider`/`model`, Relay uses the active session provider/model, and always falls back cleanly to non-LLM truncation on compactor failure or context-length overflow.
 
 ---
 

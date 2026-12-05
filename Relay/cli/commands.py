@@ -114,7 +114,24 @@ def doctor_command(
     else:
         checks.append({"name": "Ripgrep (rg)", "status": "warn", "details": "Not found; fallback python search used"})
 
-    # 6. Database and migrations
+    # 6. Sandbox isolation check
+    from Relay.security.sandbox import get_sandbox_status
+
+    tmp_cfg = None
+    try:
+        tmp_cfg = load_config(workspace_root=workspace)
+        sbx_mode = tmp_cfg.terminal.sandbox
+    except Exception:
+        sbx_mode = "restricted"
+    sbx = get_sandbox_status(sbx_mode)
+    checks.append({
+        "name": "Sandbox Isolation",
+        "status": "ok" if sbx["sandboxed"] else "warn",
+        "details": sbx["summary"],
+    })
+
+    # 7. Database and migrations
+    app_ctx = None
     try:
         app_ctx = create_app_context(workspace_root=workspace)
         checks.append({
@@ -125,20 +142,133 @@ def doctor_command(
     except Exception as e:
         checks.append({"name": "SQLite Database", "status": "fail", "details": str(e)})
 
+    # 8. Model capability & config safety checks
+    cfg_chk = tmp_cfg or (app_ctx.config if app_ctx is not None else None)
+    if cfg_chk is not None:
+        from Relay.providers.base import ModelCapabilities
+        from Relay.providers.capabilities import CapabilityRegistry
+
+        parsed_overrides = {
+            k: (v if isinstance(v, ModelCapabilities) else ModelCapabilities.model_validate(v))
+            for k, v in (cfg_chk.capabilities or {}).items()
+        }
+        cap_reg = CapabilityRegistry(user_overrides=parsed_overrides)
+        p_cfg = cfg_chk.providers.get(cfg_chk.default_provider)
+        active_model = p_cfg.model if p_cfg and p_cfg.model else cfg_chk.default_model
+        caps = cap_reg.get_capabilities(active_model, provider=cfg_chk.default_provider)
+        if caps.tool_calling is not None and caps.max_context_tokens:
+            checks.append({
+                "name": "Model Capabilities",
+                "status": "ok",
+                "details": f"{cfg_chk.default_provider}/{active_model} (ctx={caps.max_context_tokens:,}, tool_calling={caps.tool_calling})",
+            })
+        else:
+            checks.append({
+                "name": "Model Capabilities",
+                "status": "warn",
+                "details": f"Partial/unknown capability data for {cfg_chk.default_provider}/{active_model}; add [capabilities] override if needed",
+            })
+
+        warnings_found: list[str] = []
+        if cfg_chk.permission_mode == "full-auto" and cfg_chk.agent.max_turn_spend_tokens == 0:
+            warnings_found.append("full-auto mode enabled with max_turn_spend_tokens=0 (unbounded spend)")
+        if not cfg_chk.security.prompt_injection_hardening:
+            warnings_found.append("prompt_injection_hardening is disabled")
+        if not cfg_chk.security.redact_tool_secrets:
+            warnings_found.append("redact_tool_secrets is disabled")
+        if warnings_found:
+            checks.append({"name": "Config Safety", "status": "warn", "details": "; ".join(warnings_found)})
+        else:
+            checks.append({"name": "Config Safety", "status": "ok", "details": "No suspicious security overrides detected"})
+
     print_doctor_report(checks)
+
+
+def _flatten_leaves(data: Any, prefix: str = "") -> List[tuple[str, Any]]:
+    rows: List[tuple[str, Any]] = []
+    if isinstance(data, dict):
+        if not data:
+            rows.append((prefix, {}))
+        for k, v in data.items():
+            key = f"{prefix}.{k}" if prefix else str(k)
+            if isinstance(v, dict) and v:
+                rows.extend(_flatten_leaves(v, key))
+            else:
+                rows.append((key, v))
+    return rows
 
 
 @config_app.command("show")
 def config_show(
     workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="Workspace path"),
+    json_output: bool = typer.Option(False, "--json", help="Print effective config and source map as JSON"),
 ) -> None:
-    """Display active configuration with credentials redacted."""
-    cfg = load_config(workspace_root=workspace)
+    """Display active configuration with credentials redacted and provenance per setting."""
+    from Relay.config.loader import load_config_with_sources
+
+    cfg, sources = load_config_with_sources(workspace_root=workspace)
     data = cfg.model_dump()
-    for p in data.get("providers", {}).values():
+    for p_name, p in data.get("providers", {}).items():
         if isinstance(p, dict) and p.get("credential_ref"):
             p["credential_ref"] = "***REDACTED***"
-    console.print_json(data=data)
+
+    if json_output:
+        console.print_json(data={"config": data, "sources": sources})
+        return
+
+    from rich import box
+    from rich.table import Table
+
+    table = Table(
+        title="Effective Relay Configuration",
+        title_style="bold #f8fafc",
+        box=box.ROUNDED,
+        border_style=BORDER,
+        header_style=f"bold {ACCENT}",
+    )
+    table.add_column("Key", style="bold #f8fafc")
+    table.add_column("Value", style=MUTED)
+    table.add_column("Source", style=ACCENT_ALT, no_wrap=True)
+
+    for key, val in _flatten_leaves(data):
+        table.add_row(key, str(val), sources.get(key, "default"))
+
+    console.print(table)
+
+
+@config_app.command("validate")
+def config_validate(
+    workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="Workspace path"),
+) -> None:
+    """Validate global and workspace config.toml syntax and schema."""
+    from Relay.config.loader import validate_config_files
+
+    ok, errors, _ = validate_config_files(workspace_root=workspace)
+    if ok:
+        console.print(f"[{SUCCESS}]Configuration valid.[/{SUCCESS}]")
+        return
+    for err in errors:
+        console.print(f"[{ERROR}]{err}[/{ERROR}]")
+    raise typer.Exit(1)
+
+
+@config_app.command("schema")
+def config_schema(
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="Write JSON Schema to file"),
+) -> None:
+    """Emit JSON Schema for Relay config.toml editor integration."""
+    import json
+    from Relay.config.schemas import export_config_json_schema
+
+    schema = export_config_json_schema()
+    rendered = json.dumps(schema, indent=2)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(rendered + "\n", encoding="utf-8")
+        console.print(f"[{SUCCESS}]Wrote config JSON Schema to {out}[/{SUCCESS}]")
+    else:
+        sys.stdout.write(rendered + "\n")
+        sys.stdout.flush()
 
 
 @provider_app.command("list")
@@ -692,6 +822,10 @@ def interactive_session(
                     f"[{DIM}]Cached Tokens:[/{DIM}]   {state.cached_tokens_used:,} ({ratio_pct:.1f}% hit ratio)\n"
                     f"[{DIM}]Files Modified:[/{DIM}]  {', '.join(state.changed_files) if state.changed_files else 'None'}"
                 )
+                from Relay.security.sandbox import get_sandbox_status
+
+                sbx_stat = get_sandbox_status(app_ctx.config.terminal.sandbox)
+                status_body += f"\n[{DIM}]Sandbox:[/{DIM}]         {sbx_stat['summary']}"
                 if state.last_permission_decision:
                     status_body += (
                         f"\n[{DIM}]Last Permission:[/{DIM}] "
