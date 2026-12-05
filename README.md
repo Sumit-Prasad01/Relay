@@ -204,7 +204,9 @@ If `[context.compaction]` omits `provider`/`model`, Relay uses the active sessio
 
 See [Relay/ARCHITECTURE.md](ARCHITECTURE.md) for system diagrams, module contracts, SQLite schema, and security boundaries.
 
-Run the automated test suite with pytest:
+Run the automated test suite, Ruff linter, and deterministic harness checks with pytest:
 ```bash
-pytest
+pytest -m "not live"
+ruff check --no-cache Relay scripts
+relay eval run --out evals/latest.json
 ```

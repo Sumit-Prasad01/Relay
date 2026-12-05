@@ -2,7 +2,7 @@
 
 import fnmatch
 from pathlib import Path
-from typing import List, Set
+from typing import List
 
 DEFAULT_IGNORE_PATTERNS = [
     # VCS & environments
